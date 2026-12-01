@@ -1,4 +1,3 @@
-
 name: Build LibreOffice Engine - Android ARM64
 
 on:
@@ -9,22 +8,24 @@ permissions:
 
 jobs:
   build-engine:
-    name: Compile LibreOffice Core
+    name: Compile LibreOffice Core for arm64-v8a
     runs-on: ubuntu-24.04
     timeout-minutes: 350
 
     env:
-      ANDROID_NDK_VERSION: 29.0.14206865
-      BUILD_JOBS: 2
-      ENGINE_DIR: ${{ github.workspace }}/collabora-office/engine
-      BUILD_LOG: ${{ runner.temp }}/libreoffice-engine-build.log
+      ANDROID_NDK_VERSION: "29.0.14206865"
+      BUILD_JOBS: "2"
 
     steps:
+      # Keep runner-dependent paths out of job-level env.
+      - name: Initialize build paths
+        shell: bash
+        run: |
+          echo "ENGINE_DIR=$GITHUB_WORKSPACE/collabora-office/engine" >> "$GITHUB_ENV"
+          echo "BUILD_LOG=$GITHUB_WORKSPACE/libreoffice-engine-build.log" >> "$GITHUB_ENV"
+          : > "$GITHUB_WORKSPACE/libreoffice-engine-build.log"
 
-      # --------------------------------------------------
-      # 1. Free disk space
-      # --------------------------------------------------
-      - name: Free Disk Space
+      - name: Free disk space
         shell: bash
         run: |
           sudo rm -rf \
@@ -32,18 +33,13 @@ jobs:
             /opt/ghc \
             /usr/local/.ghcup \
             /opt/hostedtoolcache/CodeQL
-
           df -h
 
-      # --------------------------------------------------
-      # 2. Install build dependencies
-      # --------------------------------------------------
-      - name: Install Build Dependencies
+      - name: Install engine build dependencies
         shell: bash
         run: |
           sudo apt-get update
-
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             git \
             build-essential \
             autoconf \
@@ -77,73 +73,56 @@ jobs:
             libpam0g-dev \
             libzstd-dev \
             libssl-dev \
+            libpoco-dev \
             libfontconfig1-dev \
             libfreetype6-dev \
             libicu-dev \
             libexpat1-dev \
             zstd
-
-          echo "JAVA_HOME=$JAVA_HOME"
           java -version
           gcc --version
           pkg-config --version
 
-      # --------------------------------------------------
-      # 3. Install Android SDK and NDK
-      # --------------------------------------------------
-      - name: Install Android NDK 29
-        shell: bash
-        run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: Android SDK manager not found: $SDKMANAGER"
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --licenses >/dev/null
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "ndk;${ANDROID_NDK_VERSION}"
-
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
-
-          test -d "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
-          test -f "$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/source.properties"
-
-          echo "NDK installation verified."
-
-      # --------------------------------------------------
-      # 4. Clone Collabora Online source
-      # --------------------------------------------------
-      - name: Clone Collabora Online Monorepo
-        shell: bash
-        run: |
-          git clone \
-            --depth 1 \
-            --branch main \
-            https://github.com/CollaboraOnline/online.mirror.git \
-            "$GITHUB_WORKSPACE/collabora-office"
-
-          cd "$GITHUB_WORKSPACE/collabora-office"
-
-          echo "Source commit:"
-          git rev-parse HEAD
-
-          test -f engine/autogen.sh
-          test -f engine/Makefile
-
-      # --------------------------------------------------
-      # 5. Configure ARM64 Android Engine
-      # --------------------------------------------------
-      - name: Configure LibreOffice Engine
+      - name: Install Android SDK platform and NDK
         shell: bash
         run: |
           set -Eeuo pipefail
 
+          : "${ANDROID_HOME:?ANDROID_HOME is not set on this runner}"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found at $SDKMANAGER"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+          NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          test -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "NDK installed at: $NDK_PATH"
+
+      - name: Clone Collabora Online source mirror
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git clone --depth 1 \
+            https://github.com/CollaboraOnline/online.mirror.git \
+            "$GITHUB_WORKSPACE/collabora-office"
+
+          test -x "$GITHUB_WORKSPACE/collabora-office/engine/autogen.sh"
+          git -C "$GITHUB_WORKSPACE/collabora-office" rev-parse HEAD
+
+      - name: Configure LibreOffice engine for ARM64 Android
+        shell: bash
+        run: |
+          set -Eeuo pipefail
           cd "$ENGINE_DIR"
 
           cat > autogen.input <<EOF
@@ -154,128 +133,99 @@ jobs:
           --enable-sal-log
           EOF
 
-          echo "Engine configuration:"
-          cat autogen.input
-
           export PKG_CONFIG_FOR_BUILD=/usr/bin/pkg-config
-
           ./autogen.sh 2>&1 | tee "$BUILD_LOG"
 
-      # --------------------------------------------------
-      # 6. Compile LibreOffice Core
-      # --------------------------------------------------
-      - name: Build LibreOffice ARM64 Engine
+      - name: Compile LibreOffice engine
         shell: bash
         run: |
           set -Eeuo pipefail
-
           cd "$ENGINE_DIR"
-
           export PKG_CONFIG_FOR_BUILD=/usr/bin/pkg-config
-
           make -j"$BUILD_JOBS" 2>&1 | tee -a "$BUILD_LOG"
 
-      # --------------------------------------------------
-      # 7. Verify Engine Build
-      # --------------------------------------------------
-      - name: Verify ARM64 Engine
+      - name: Verify ARM64 engine output
         shell: bash
         run: |
           set -Eeuo pipefail
-
           cd "$ENGINE_DIR"
 
-          echo "Checking generated engine..."
-
-          if [ ! -f "instdir/program/setuprc" ]; then
-            echo "ERROR: Engine setup file missing."
+          test -f config_host.mk || {
+            echo "ERROR: config_host.mk was not generated"
             exit 1
-          fi
+          }
 
-          if [ ! -f "config_host.mk" ]; then
-            echo "ERROR: config_host.mk missing."
+          test -f instdir/program/setuprc || {
+            echo "ERROR: instdir/program/setuprc was not generated"
             exit 1
-          fi
+          }
 
-          if ! grep -q 'ANDROID_APP_ABI=arm64-v8a' config_host.mk; then
-            echo "ERROR: Engine is not configured for arm64-v8a."
+          if ! grep -q '^export ANDROID_APP_ABI=arm64-v8a$' config_host.mk; then
+            echo "ERROR: Build configuration does not report arm64-v8a"
             grep 'ANDROID_APP_ABI' config_host.mk || true
             exit 1
           fi
 
-          echo "Engine architecture verified."
-          echo "Engine setup file verified."
+          test -d workdir || {
+            echo "ERROR: engine workdir is missing"
+            exit 1
+          }
 
+          echo "LibreOffice ARM64 engine checks passed."
           du -sh instdir workdir
+          {
+            echo "## LibreOffice engine build passed"
+            echo "- Target ABI: arm64-v8a"
+            echo "- Android NDK: $ANDROID_NDK_VERSION"
+            echo "- Distro: CPAndroidAarch64"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "### LibreOffice ARM64 Engine Build Successful" >> "$GITHUB_STEP_SUMMARY"
-          echo "- ABI: arm64-v8a" >> "$GITHUB_STEP_SUMMARY"
-          echo "- NDK: $ANDROID_NDK_VERSION" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Configuration: CPAndroidAarch64" >> "$GITHUB_STEP_SUMMARY"
-
-      # --------------------------------------------------
-      # 8. Package Engine Build Tree
-      # --------------------------------------------------
-      - name: Package Engine Build
+      - name: Package engine build tree
         shell: bash
         run: |
           set -Eeuo pipefail
-
           cd "$GITHUB_WORKSPACE/collabora-office"
 
-          OUTPUT="$RUNNER_TEMP/zoffice-libreoffice-engine-arm64-v8a.tar.zst"
-
-          tar --zstd -cf "$OUTPUT" \
+          tar --zstd -cf "$GITHUB_WORKSPACE/zoffice-libreoffice-engine-arm64-v8a.tar.zst" \
             engine/instdir \
             engine/workdir \
             engine/config_host.mk \
             engine/config.status \
             engine/autogen.input
 
-          sha256sum "$OUTPUT" | tee "$RUNNER_TEMP/engine-sha256.txt"
+          sha256sum zoffice-libreoffice-engine-arm64-v8a.tar.zst \
+            > "$GITHUB_WORKSPACE/engine-sha256.txt"
+          ls -lh "$GITHUB_WORKSPACE/zoffice-libreoffice-engine-arm64-v8a.tar.zst"
 
-          ls -lh "$OUTPUT"
-
-      # --------------------------------------------------
-      # 9. Upload Engine Artifact
-      # --------------------------------------------------
-      - name: Upload LibreOffice Engine Artifact
+      - name: Upload engine build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ZOffice-LibreOffice-Engine-arm64-v8a
           path: |
-            ${{ runner.temp }}/zoffice-libreoffice-engine-arm64-v8a.tar.zst
-            ${{ runner.temp }}/engine-sha256.txt
+            zoffice-libreoffice-engine-arm64-v8a.tar.zst
+            engine-sha256.txt
+          if-no-files-found: error
           compression-level: 0
-          retention-days: 90
+          retention-days: 30
 
-      # --------------------------------------------------
-      # 10. Report Build Errors
-      # --------------------------------------------------
-      - name: Publish Build Diagnostics
+      - name: Publish build diagnostics
         if: failure()
         shell: bash
         run: |
           {
-            echo "## LibreOffice Engine Build Failed"
-            echo ""
-            echo "### Last 40 log lines"
+            echo "## LibreOffice engine build failed"
+            echo
+            echo "### Last 60 log lines"
             echo '```text'
-
             if [ -f "$BUILD_LOG" ]; then
-              tail -n 40 "$BUILD_LOG"
+              tail -n 60 "$BUILD_LOG"
             else
-              echo "Build log was not created."
+              echo "No engine build log exists; failure may have happened before compilation."
             fi
-
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # --------------------------------------------------
-      # 11. Always Show Disk Usage
-      # --------------------------------------------------
-      - name: Final Disk Report
+      - name: Final disk report
         if: always()
         shell: bash
-        run: |
-          df -h
+        run: df -h
