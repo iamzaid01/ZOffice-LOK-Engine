@@ -1,0 +1,206 @@
+name: Package LibreOfficeKit AAR (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Optional: Run ID of build-lok-engine.yml (leave blank for latest green run)"
+        required: false
+        default: ""
+      release_tag:
+        description: "GitHub Release tag for the permanent AAR"
+        required: false
+        default: "lok-v1.0"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  package-aar:
+    name: Package zoffice-lok-arm64-v8a.aar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Free disk space & install tools
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd zip unzip default-jdk-headless
+          df -h
+
+      - name: Download existing LibreOffice ARM64 artifact (zero recompile)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
+        run: |
+          set -Eeuo pipefail
+          RUN_ID="$INPUT_RUN_ID"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow "build-lok-engine.yml" \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId')
+          fi
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "ERROR: Could not find a successful build-lok-engine.yml run."
+            exit 1
+          fi
+          echo "Using build-lok-engine.yml run ID: $RUN_ID"
+          mkdir -p "$GITHUB_WORKSPACE/artifact"
+          gh run download "$RUN_ID" \
+            --repo "${{ github.repository }}" \
+            --name "ZOffice-LibreOffice-Engine-arm64-v8a" \
+            --dir "$GITHUB_WORKSPACE/artifact"
+          ls -lh "$GITHUB_WORKSPACE/artifact"
+
+      - name: Selectively extract ARM64 .so & runtime assets (skipping workdir)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/artifact/zoffice-libreoffice-engine-arm64-v8a.tar.zst"
+          test -s "$ARCHIVE"
+
+          mkdir -p "$GITHUB_WORKSPACE/extracted"
+          tar --zstd -xf "$ARCHIVE" -C "$GITHUB_WORKSPACE/extracted" \
+            engine/instdir \
+            engine/android/obj/local/arm64-v8a \
+            engine/config_host.mk \
+            engine/autogen.input
+
+          rm -f "$ARCHIVE"
+          du -sh "$GITHUB_WORKSPACE/extracted/engine"/*
+          ls -lh "$GITHUB_WORKSPACE/extracted/engine/android/obj/local/arm64-v8a/"
+
+      - name: Build zoffice-lok-arm64-v8a.aar
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          EXT="$GITHUB_WORKSPACE/extracted/engine"
+          AAR_DIR="$GITHUB_WORKSPACE/aar_stage"
+          mkdir -p "$AAR_DIR/jni/arm64-v8a" "$AAR_DIR/assets/lok" "$AAR_DIR/java_src/com/zoffice/lok" "$AAR_DIR/classes_out"
+
+          # 1. Copy native ARM64 libraries (strip debug symbols if llvm-strip available)
+          cp "$EXT/android/obj/local/arm64-v8a"/*.so "$AAR_DIR/jni/arm64-v8a/"
+          test -f "$AAR_DIR/jni/arm64-v8a/liblo-native-code.so"
+
+          # Ensure libc++_shared.so is bundled if not already present
+          if [ ! -f "$AAR_DIR/jni/arm64-v8a/libc++_shared.so" ]; then
+            CXX_SO=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -path "*/aarch64-linux-android/libc++_shared.so" 2>/dev/null | head -n 1 || true)
+            if [ -n "$CXX_SO" ]; then
+              cp "$CXX_SO" "$AAR_DIR/jni/arm64-v8a/"
+            fi
+          fi
+
+          STRIP_BIN=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -name "llvm-strip" 2>/dev/null | head -n 1 || true)
+          if [ -n "$STRIP_BIN" ]; then
+            "$STRIP_BIN" --strip-unneeded "$AAR_DIR/jni/arm64-v8a"/*.so || true
+          fi
+
+          # 2. Copy minimal LibreOffice runtime files into assets/lok
+          mkdir -p "$AAR_DIR/assets/lok/program" "$AAR_DIR/assets/lok/share"
+          if [ -d "$EXT/instdir/program" ]; then
+            cp -r "$EXT/instdir/program"/* "$AAR_DIR/assets/lok/program/" || true
+            # Remove desktop-only or giant duplicate .so files from assets (native libs live in jni/arm64-v8a)
+            find "$AAR_DIR/assets/lok/program" -type f \( -name "*.so" -o -name "*.a" \) -delete || true
+          fi
+          if [ -d "$EXT/instdir/share" ]; then
+            for sub in config registry filter fingerprint; do
+              if [ -d "$EXT/instdir/share/$sub" ]; then
+                cp -r "$EXT/instdir/share/$sub" "$AAR_DIR/assets/lok/share/"
+              fi
+            done
+          fi
+
+          # 3. Compile marker & metadata class into classes.jar (Java 11 bytecode)
+          cat > "$AAR_DIR/java_src/com/zoffice/lok/LokNativeRuntime.java" <<'JAVAEOF'
+          package com.zoffice.lok;
+
+          public final class LokNativeRuntime {
+              public static final String ABI = "arm64-v8a";
+              public static final String ENGINE_LIB = "lo-native-code";
+              public static final String ASSETS_PREFIX = "lok";
+
+              private static volatile boolean loaded = false;
+
+              public static synchronized boolean ensureLoaded() {
+                  if (loaded) return true;
+                  try {
+                      try { System.loadLibrary("c++_shared"); } catch (Throwable ignored) {}
+                      System.loadLibrary(ENGINE_LIB);
+                      loaded = true;
+                  } catch (Throwable t) {
+                      loaded = false;
+                  }
+                  return loaded;
+              }
+          }
+          JAVAEOF
+
+          javac --release 11 -d "$AAR_DIR/classes_out" "$AAR_DIR/java_src/com/zoffice/lok/LokNativeRuntime.java"
+          jar cf "$AAR_DIR/classes.jar" -C "$AAR_DIR/classes_out" .
+          rm -rf "$AAR_DIR/java_src" "$AAR_DIR/classes_out"
+
+          # 4. AndroidManifest.xml & R.txt
+          cat > "$AAR_DIR/AndroidManifest.xml" <<'XMLEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.zoffice.lok">
+              <uses-sdk android:minSdkVersion="26" />
+          </manifest>
+          XMLEOF
+          : > "$AAR_DIR/R.txt"
+
+          # 5. Zip into zoffice-lok-arm64-v8a.aar
+          AAR_OUT="$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar"
+          (cd "$AAR_DIR" && zip -r -9 "$AAR_OUT" AndroidManifest.xml classes.jar R.txt jni assets >/dev/null)
+          sha256sum "$AAR_OUT" > "$GITHUB_WORKSPACE/zoffice-lok-sha256.txt"
+          ls -lh "$AAR_OUT"
+          cat "$GITHUB_WORKSPACE/zoffice-lok-sha256.txt"
+
+      - name: Publish permanent GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'lok-v1.0' }}
+        run: |
+          set -Eeuo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar" \
+              "$GITHUB_WORKSPACE/zoffice-lok-sha256.txt" \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar" \
+              "$GITHUB_WORKSPACE/zoffice-lok-sha256.txt" \
+              --repo "${{ github.repository }}" \
+              --title "ZOffice LibreOfficeKit Engine ($TAG)" \
+              --notes "Offline ARM64 LibreOfficeKit engine AAR packaged from build-lok-engine.yml."
+          fi
+
+          DL_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/zoffice-lok-arm64-v8a.aar"
+          {
+            echo "## zoffice-lok-arm64-v8a.aar Ready"
+            echo "- Release Tag: \`$TAG\`"
+            echo "- Direct AAR URL (for ZOffice APK workflow):"
+            echo '```text'
+            echo "$DL_URL"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AAR workflow artifact backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: zoffice-lok-arm64-v8a-aar
+          path: |
+            ${{ github.workspace }}/zoffice-lok-arm64-v8a.aar
+            ${{ github.workspace }}/zoffice-lok-sha256.txt
+          retention-days: 30
