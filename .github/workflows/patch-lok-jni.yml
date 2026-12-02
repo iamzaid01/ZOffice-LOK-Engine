@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   patch-jni:
-    name: Add Android bootstraprc/versionrc + Verify main.xcd in AAR
+    name: Unpack sofficerc + Set URE_BOOTSTRAP before COKit.initializeNative
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
@@ -33,63 +33,174 @@ jobs:
             --clobber
           unzip -qo "$GITHUB_WORKSPACE/aar_work/zoffice-lok-arm64-v8a.aar" -d "$GITHUB_WORKSPACE/aar_unpacked"
 
-      - name: Add Android bootstraprc, versionrc, & verify share/registry/main.xcd
+      - name: Update LokNativeRuntime.java to write dataDir/program/sofficerc + URE_BOOTSTRAP
         shell: bash
         run: |
           set -Eeuo pipefail
-          ASSETS="$GITHUB_WORKSPACE/aar_unpacked/assets"
-          mkdir -p "$ASSETS/program" "$ASSETS/share/registry" "$ASSETS/etc/fonts"
+          ANDROID_JAR=$(find "${ANDROID_HOME}/platforms" -name "android.jar" | sort -V | tail -n 1)
+          mkdir -p "$GITHUB_WORKSPACE/classes_work" "$GITHUB_WORKSPACE/java_src/com/zoffice/lok"
+          unzip -qo "$GITHUB_WORKSPACE/aar_unpacked/classes.jar" -d "$GITHUB_WORKSPACE/classes_work"
 
-          cat > "$ASSETS/program/bootstraprc" <<'BOOTEOF'
-          [Bootstrap]
-          InstallMode=<installmode>
-          ProductKey=LibreOffice 24.04
-          UserInstallation=file://$APP_DATA_DIR/cache/lo_profile
-          BOOTEOF
+          cat > "$GITHUB_WORKSPACE/java_src/com/zoffice/lok/LokNativeRuntime.java" <<'JAVAEOF'
+          package com.zoffice.lok;
 
-          cat > "$ASSETS/program/versionrc" <<'VEREOF'
-          [Version]
-          AllLanguages=en-US
-          BuildVersion=
-          buildid=1
-          ProductMajor=240
-          ProductMinor=4
-          VEREOF
+          import android.content.Context;
+          import android.content.res.AssetManager;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+          import org.libreoffice.kit.COKit;
 
-          cat > "$ASSETS/program/fundamentalrc" <<'RCEOF'
-          [Bootstrap]
-          LO_LIB_DIR=file://$APP_DATA_DIR/lib/
-          BRAND_BASE_DIR=file:///assets
-          BRAND_SHARE_SUBDIR=share
-          CONFIGURATION_LAYERS=xcsxcu:${BRAND_BASE_DIR}/share/registry res:${BRAND_BASE_DIR}/share/registry
-          URE_BIN_DIR=file:///assets/program
-          URE_MORE_TYPES=file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb
-          URE_MORE_SERVICES=file:///assets/program/services/services.rdb
-          RCEOF
+          public final class LokNativeRuntime {
+              public static final String ABI = "arm64-v8a";
+              public static final String ENGINE_LIB = "lo-native-code";
+              public static final String JNI_LIB = "zoffice_lok_jni";
 
-          cat > "$ASSETS/program/unorc" <<'UNORCEOF'
-          [Bootstrap]
-          URE_INTERNAL_LIB_DIR=file://$APP_DATA_DIR/lib/
-          UNO_TYPES=file:///assets/program/types.rdb file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb
-          UNO_SERVICES=file:///assets/program/services.rdb file:///assets/program/services/services.rdb
-          UNORCEOF
+              private static volatile boolean loaded = false;
+              private static volatile boolean jniReady = false;
+              private static volatile long coKitHandle = 0L;
+              private static volatile String lastLoadError = "";
 
-          cat > "$ASSETS/program/sofficerc" <<'SOFFEOF'
-          [Bootstrap]
-          Logo=1
-          NativeProgress=1
-          URE_BOOTSTRAP=file:///assets/program/fundamentalrc
-          HOME=$APP_DATA_DIR/cache
-          OSL_SOCKET_PATH=$APP_DATA_DIR/cache
-          SOFFEOF
+              public static native void nativeBeginDiagnostics(String logPath);
+              public static native void nativeLogStep(String msg);
+              public static native boolean nativeConvertToPdfWithHandle(long handle, String inputPath, String outputPdfPath);
+              public static native String nativeGetLastError();
 
-          {
-            echo "## AAR Registry & RC Verification"
-            echo '```text'
-            ls -lh "$ASSETS/program/"*rc 2>/dev/null || true
-            ls -lh "$ASSETS/share/registry/"*.xcd 2>/dev/null | head -n 20 || echo "WARNING: No .xcd files in assets/share/registry/"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+              public static String getLastLoadError() {
+                  return lastLoadError;
+              }
+
+              public static void beginDiagnostics(String logPath) {
+                  if (isJniReady()) {
+                      try { nativeBeginDiagnostics(logPath); } catch (Throwable ignored) {}
+                  }
+              }
+
+              public static synchronized boolean ensureLoaded() {
+                  if (loaded) return true;
+                  try {
+                      String[] preloads = {"c++_shared", "nspr4", "plc4", "plds4", "nssutil3", "nss3", "smime3", "softokn3", "freebl3"};
+                      for (String lib : preloads) {
+                          try { System.loadLibrary(lib); } catch (Throwable ignored) {}
+                      }
+                      System.loadLibrary(ENGINE_LIB);
+                      try {
+                          System.loadLibrary(JNI_LIB);
+                          jniReady = true;
+                      } catch (Throwable jt) {
+                          jniReady = false;
+                          lastLoadError = "JNI load error: " + jt.getMessage();
+                      }
+                      loaded = true;
+                  } catch (Throwable t) {
+                      loaded = false;
+                      lastLoadError = t.getClass().getSimpleName() + ": " + t.getMessage();
+                  }
+                  return loaded;
+              }
+
+              public static boolean isJniReady() {
+                  return ensureLoaded() && jniReady;
+              }
+
+              private static void writeText(File f, String content) throws Exception {
+                  if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                  try (FileOutputStream fos = new FileOutputStream(f)) {
+                      fos.write(content.getBytes(StandardCharsets.UTF_8));
+                  }
+              }
+
+              public static synchronized boolean initWithContext(Context ctx) {
+                  if (!isJniReady()) return false;
+                  if (coKitHandle != 0L) return true;
+                  try {
+                      String dataDir = ctx.getApplicationInfo().dataDir;
+                      String cacheDir = ctx.getCacheDir().getCanonicalPath();
+                      String apkFile = ctx.getPackageResourcePath();
+                      String libDir = ctx.getApplicationInfo().nativeLibraryDir;
+                      AssetManager am = ctx.getAssets();
+
+                      // Unpack Android rc files into dataDir/program/ so COKit finds fundamentalrc & main.xcd
+                      File progDir = new File(dataDir, "program");
+                      File profDir = new File(cacheDir, "lo_profile");
+                      profDir.mkdirs();
+
+                      writeText(new File(progDir, "sofficerc"),
+                          "[Bootstrap]\n" +
+                          "Logo=1\n" +
+                          "NativeProgress=1\n" +
+                          "URE_BOOTSTRAP=file://" + progDir.getCanonicalPath() + "/fundamentalrc\n" +
+                          "HOME=" + cacheDir + "\n" +
+                          "OSL_SOCKET_PATH=" + cacheDir + "\n");
+
+                      writeText(new File(progDir, "fundamentalrc"),
+                          "[Bootstrap]\n" +
+                          "LO_LIB_DIR=file://" + libDir + "/\n" +
+                          "BRAND_BASE_DIR=file:///assets\n" +
+                          "BRAND_SHARE_SUBDIR=share\n" +
+                          "CONFIGURATION_LAYERS=xcsxcu:file:///assets/share/registry res:file:///assets/share/registry\n" +
+                          "URE_BIN_DIR=file:///assets/program\n" +
+                          "URE_MORE_TYPES=file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb\n" +
+                          "URE_MORE_SERVICES=file:///assets/program/services/services.rdb\n");
+
+                      writeText(new File(progDir, "unorc"),
+                          "[Bootstrap]\n" +
+                          "URE_INTERNAL_LIB_DIR=file://" + libDir + "/\n" +
+                          "UNO_TYPES=file:///assets/program/types.rdb file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb\n" +
+                          "UNO_SERVICES=file:///assets/program/services.rdb file:///assets/program/services/services.rdb\n");
+
+                      writeText(new File(progDir, "bootstraprc"),
+                          "[Bootstrap]\n" +
+                          "InstallMode=<installmode>\n" +
+                          "ProductKey=LibreOffice 24.04\n" +
+                          "UserInstallation=file://" + profDir.getCanonicalPath() + "\n");
+
+                      try {
+                          COKit.putenv("URE_BOOTSTRAP=file://" + progDir.getCanonicalPath() + "/fundamentalrc");
+                          COKit.putenv("BRAND_BASE_DIR=file:///assets");
+                          COKit.putenv("CONFIGURATION_LAYERS=xcsxcu:file:///assets/share/registry res:file:///assets/share/registry");
+                          COKit.putenv("FONTCONFIG_FILE=/assets/etc/fonts/fonts.conf");
+                      } catch (Throwable ignored) {}
+
+                      nativeLogStep("Unpacked rc files to " + progDir.getCanonicalPath() + " & calling COKit.initializeNative...");
+                      boolean ok = COKit.initializeNative(dataDir, cacheDir, apkFile, am);
+                      nativeLogStep("COKit.initializeNative returned " + ok);
+                      if (!ok) {
+                          lastLoadError = "COKit.initializeNative returned false";
+                          return false;
+                      }
+                      long h = COKit.getCOKitHandle();
+                      nativeLogStep("COKit.getCOKitHandle returned " + h);
+                      if (h == 0L) {
+                          lastLoadError = "COKit.getCOKitHandle returned 0";
+                          return false;
+                      }
+                      coKitHandle = h;
+                      return true;
+                  } catch (Throwable t) {
+                      Throwable cause = (t.getCause() != null) ? t.getCause() : t;
+                      lastLoadError = "COKit init error: " + cause.getClass().getSimpleName() + ": " + cause.getMessage();
+                      try { nativeLogStep("EXCEPTION: " + lastLoadError); } catch (Throwable ignored) {}
+                      return false;
+                  }
+              }
+
+              public static boolean convertToPdf(Context ctx, String inPath, String outPdf) {
+                  if (!initWithContext(ctx)) return false;
+                  boolean ok = nativeConvertToPdfWithHandle(coKitHandle, inPath, outPdf);
+                  if (!ok) {
+                      String err = nativeGetLastError();
+                      if (err != null && !err.isEmpty()) lastLoadError = err;
+                  }
+                  return ok;
+              }
+          }
+          JAVAEOF
+
+          javac --release 11 -classpath "$ANDROID_JAR:$GITHUB_WORKSPACE/classes_work" -d "$GITHUB_WORKSPACE/classes_work" \
+            "$GITHUB_WORKSPACE/java_src/com/zoffice/lok/LokNativeRuntime.java"
+
+          jar cf "$GITHUB_WORKSPACE/aar_unpacked/classes.jar" -C "$GITHUB_WORKSPACE/classes_work" .
 
           AAR_OUT="$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar"
           (cd "$GITHUB_WORKSPACE/aar_unpacked" && zip -r -9 "$AAR_OUT" . >/dev/null)
