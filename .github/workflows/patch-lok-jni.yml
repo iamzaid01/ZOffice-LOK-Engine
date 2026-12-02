@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   patch-jni:
-    name: Inspect Symbols & Patch libzoffice_lok_jni.so
+    name: Wire COKit + Bootstrap + JNI Renderer into AAR
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
@@ -35,29 +35,8 @@ jobs:
             --dir "$GITHUB_WORKSPACE/aar_work" \
             --clobber
           unzip -qo "$GITHUB_WORKSPACE/aar_work/zoffice-lok-arm64-v8a.aar" -d "$GITHUB_WORKSPACE/aar_unpacked"
-          ls -lh "$GITHUB_WORKSPACE/aar_unpacked/jni/arm64-v8a/"
 
-      - name: Inspect exported LOK symbols in liblo-native-code.so
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          SO="$GITHUB_WORKSPACE/aar_unpacked/jni/arm64-v8a/liblo-native-code.so"
-          nm -D --defined-only "$SO" | grep -iE 'libreofficekit|lok_init|lok_|Java_org_libreoffice|Java_com_collabora|lo_initialize' | head -n 80 > "$GITHUB_WORKSPACE/lok_symbols.txt" || true
-          echo "=== Exported LOK / JNI Symbols (first 80) ==="
-          cat "$GITHUB_WORKSPACE/lok_symbols.txt"
-          {
-            echo "## Exported LOK / Android JNI Symbols in liblo-native-code.so"
-            echo '```text'
-            if [ -s "$GITHUB_WORKSPACE/lok_symbols.txt" ]; then
-              cat "$GITHUB_WORKSPACE/lok_symbols.txt"
-            else
-              echo "(No matching lok/Java symbols found — listing first 50 dynamic exports)"
-              nm -D --defined-only "$SO" | head -n 50
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Compile updated libzoffice_lok_jni.so (probing all LOK C hooks)
+      - name: Compile C++ Handle-Based JNI Bridge + COKit/Bootstrap Classes
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -72,9 +51,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/jni_build"
           cat > "$GITHUB_WORKSPACE/jni_build/zoffice_lok_jni.cpp" <<'CPPEOF'
           #include <jni.h>
-          #include <dlfcn.h>
-          #include <stdlib.h>
-          #include <string.h>
+          #include <stdint.h>
           #include <string>
           #include <mutex>
 
@@ -109,12 +86,7 @@ jobs:
               LibreOfficeKitDocumentClass* pClass;
           };
 
-          typedef LibreOfficeKit* (*LokHook1Fn)(const char* install_path);
-          typedef LibreOfficeKit* (*LokHook2Fn)(const char* install_path, const char* user_profile_url);
-
           static std::mutex g_mutex;
-          static void* g_dl = nullptr;
-          static LibreOfficeKit* g_lok = nullptr;
           static std::string g_last_err;
 
           static std::string toFileUrl(const std::string& path) {
@@ -122,64 +94,13 @@ jobs:
               return std::string("file://") + path;
           }
 
-          static void* findSym(const char* name) {
-              void* s = dlsym(g_dl, name);
-              if (!s) s = dlsym(RTLD_DEFAULT, name);
-              return s;
-          }
-
           extern "C" JNIEXPORT jboolean JNICALL
-          Java_com_zoffice_lok_LokNativeRuntime_nativeInit(JNIEnv* env, jclass, jstring jProgramDir, jstring jUserProfile) {
+          Java_com_zoffice_lok_LokNativeRuntime_nativeConvertToPdfWithHandle(
+              JNIEnv* env, jclass, jlong jHandle, jstring jInPath, jstring jOutPdf) {
               std::lock_guard<std::mutex> lock(g_mutex);
-              if (g_lok != nullptr) return JNI_TRUE;
-
-              const char* prog = env->GetStringUTFChars(jProgramDir, nullptr);
-              const char* prof = jUserProfile ? env->GetStringUTFChars(jUserProfile, nullptr) : nullptr;
-              std::string progStr = prog ? prog : "";
-              std::string profStr = prof ? prof : "";
-              if (prog) env->ReleaseStringUTFChars(jProgramDir, prog);
-              if (prof) env->ReleaseStringUTFChars(jUserProfile, prof);
-
-              if (!g_dl) {
-                  g_dl = dlopen("liblo-native-code.so", RTLD_NOW | RTLD_GLOBAL);
-                  if (!g_dl) {
-                      const char* e = dlerror();
-                      g_last_err = e ? e : "dlopen(liblo-native-code.so) failed";
-                      return JNI_FALSE;
-                  }
-              }
-
-              const char* hook2Names[] = {"libreofficekit_hook_2", "lok_init_2"};
-              for (const char* nm : hook2Names) {
-                  LokHook2Fn fn2 = (LokHook2Fn)findSym(nm);
-                  if (fn2) {
-                      g_lok = fn2(progStr.c_str(), profStr.empty() ? nullptr : toFileUrl(profStr).c_str());
-                      if (g_lok) break;
-                  }
-              }
-              if (!g_lok) {
-                  const char* hook1Names[] = {"libreofficekit_hook", "lok_init"};
-                  for (const char* nm : hook1Names) {
-                      LokHook1Fn fn1 = (LokHook1Fn)findSym(nm);
-                      if (fn1) {
-                          g_lok = fn1(progStr.c_str());
-                          if (g_lok) break;
-                      }
-                  }
-              }
-              if (!g_lok) {
-                  g_last_err = "No LOK C hook found (check lok_symbols.txt in GitHub Summary)";
-                  return JNI_FALSE;
-              }
-              g_last_err.clear();
-              return JNI_TRUE;
-          }
-
-          extern "C" JNIEXPORT jboolean JNICALL
-          Java_com_zoffice_lok_LokNativeRuntime_nativeConvertToPdf(JNIEnv* env, jclass, jstring jInPath, jstring jOutPdf) {
-              std::lock_guard<std::mutex> lock(g_mutex);
-              if (!g_lok || !g_lok->pClass || !g_lok->pClass->documentLoad) {
-                  g_last_err = "LOK not initialized";
+              LibreOfficeKit* lok = reinterpret_cast<LibreOfficeKit*>(static_cast<intptr_t>(jHandle));
+              if (!lok || !lok->pClass || !lok->pClass->documentLoad) {
+                  g_last_err = "COKit handle is null";
                   return JNI_FALSE;
               }
               const char* inP = env->GetStringUTFChars(jInPath, nullptr);
@@ -189,18 +110,18 @@ jobs:
               if (inP) env->ReleaseStringUTFChars(jInPath, inP);
               if (outP) env->ReleaseStringUTFChars(jOutPdf, outP);
 
-              LibreOfficeKitDocument* doc = g_lok->pClass->documentLoad(g_lok, inUrl.c_str());
+              LibreOfficeKitDocument* doc = lok->pClass->documentLoad(lok, inUrl.c_str());
               if (!doc || !doc->pClass || !doc->pClass->saveAs) {
-                  char* err = g_lok->pClass->getError ? g_lok->pClass->getError(g_lok) : nullptr;
+                  char* err = lok->pClass->getError ? lok->pClass->getError(lok) : nullptr;
                   g_last_err = err ? err : "documentLoad returned null";
-                  if (err && g_lok->pClass->freeError) g_lok->pClass->freeError(err);
+                  if (err && lok->pClass->freeError) lok->pClass->freeError(err);
                   return JNI_FALSE;
               }
               int ok = doc->pClass->saveAs(doc, outUrl.c_str(), "pdf", nullptr);
               if (!ok) {
-                  char* err = g_lok->pClass->getError ? g_lok->pClass->getError(g_lok) : nullptr;
+                  char* err = lok->pClass->getError ? lok->pClass->getError(lok) : nullptr;
                   g_last_err = err ? err : "saveAs(pdf) failed";
-                  if (err && g_lok->pClass->freeError) g_lok->pClass->freeError(err);
+                  if (err && lok->pClass->freeError) lok->pClass->freeError(err);
               } else {
                   g_last_err.clear();
               }
@@ -218,7 +139,135 @@ jobs:
           "$CLANGXX" -shared -fPIC -O2 -std=c++17 \
             "$GITHUB_WORKSPACE/jni_build/zoffice_lok_jni.cpp" \
             -o "$GITHUB_WORKSPACE/aar_unpacked/jni/arm64-v8a/libzoffice_lok_jni.so" \
-            -ldl -llog
+            -llog
+
+          # Compile COKit + Bootstrap + LokNativeRuntime into classes.jar
+          ANDROID_JAR=$(find "${ANDROID_HOME}/platforms" -name "android.jar" | sort -V | tail -n 1)
+          echo "Using android.jar: $ANDROID_JAR"
+
+          SRC_DIR="$GITHUB_WORKSPACE/java_src"
+          OUT_DIR="$GITHUB_WORKSPACE/classes_out"
+          mkdir -p "$SRC_DIR/org/libreoffice/android" "$SRC_DIR/org/libreoffice/kit" "$SRC_DIR/com/zoffice/lok" "$OUT_DIR"
+
+          cat > "$SRC_DIR/org/libreoffice/android/Bootstrap.java" <<'JAVAEOF'
+          package org.libreoffice.android;
+
+          public final class Bootstrap {
+              public static native boolean setup(String dataDir, String cacheDir, String apkFile);
+              public static native void putenv(String string);
+              public static native void redirect_stdio(boolean state);
+              public static native void setCommandArgs(String[] args);
+          }
+          JAVAEOF
+
+          cat > "$SRC_DIR/org/libreoffice/kit/COKit.java" <<'JAVAEOF'
+          package org.libreoffice.kit;
+
+          import android.content.res.AssetManager;
+
+          public final class COKit {
+              public static native boolean initializeNative(String dataDir, String cacheDir, String apkFile, AssetManager assetManager);
+              public static native long getCOKitHandle();
+              public static native void putenv(String string);
+              public static native void redirectStdio(boolean state);
+          }
+          JAVAEOF
+
+          cat > "$SRC_DIR/com/zoffice/lok/LokNativeRuntime.java" <<'JAVAEOF'
+          package com.zoffice.lok;
+
+          import android.content.Context;
+          import org.libreoffice.android.Bootstrap;
+          import org.libreoffice.kit.COKit;
+
+          public final class LokNativeRuntime {
+              public static final String ABI = "arm64-v8a";
+              public static final String ENGINE_LIB = "lo-native-code";
+              public static final String JNI_LIB = "zoffice_lok_jni";
+              public static final String ASSETS_PREFIX = "lok";
+
+              private static volatile boolean loaded = false;
+              private static volatile boolean jniReady = false;
+              private static volatile long coKitHandle = 0L;
+              private static volatile String lastLoadError = "";
+
+              public static native boolean nativeConvertToPdfWithHandle(long handle, String inputPath, String outputPdfPath);
+              public static native String nativeGetLastError();
+
+              public static String getLastLoadError() {
+                  return lastLoadError;
+              }
+
+              public static synchronized boolean ensureLoaded() {
+                  if (loaded) return true;
+                  try {
+                      String[] preloads = {"c++_shared", "nspr4", "plc4", "plds4", "nssutil3", "nss3", "smime3", "softokn3", "freebl3"};
+                      for (String lib : preloads) {
+                          try { System.loadLibrary(lib); } catch (Throwable ignored) {}
+                      }
+                      System.loadLibrary(ENGINE_LIB);
+                      try {
+                          System.loadLibrary(JNI_LIB);
+                          jniReady = true;
+                      } catch (Throwable jt) {
+                          jniReady = false;
+                          lastLoadError = "JNI load error: " + jt.getMessage();
+                      }
+                      loaded = true;
+                  } catch (Throwable t) {
+                      loaded = false;
+                      lastLoadError = t.getClass().getSimpleName() + ": " + t.getMessage();
+                  }
+                  return loaded;
+              }
+
+              public static boolean isJniReady() {
+                  return ensureLoaded() && jniReady;
+              }
+
+              public static synchronized boolean initWithContext(Context ctx) {
+                  if (!isJniReady()) return false;
+                  if (coKitHandle != 0L) return true;
+                  try {
+                      String dataDir = ctx.getApplicationInfo().dataDir;
+                      String cacheDir = ctx.getCacheDir().getCanonicalPath();
+                      String apkFile = ctx.getPackageResourcePath();
+                      try { Bootstrap.setup(dataDir, cacheDir, apkFile); } catch (Throwable ignored) {}
+                      boolean ok = COKit.initializeNative(dataDir, cacheDir, apkFile, ctx.getAssets());
+                      if (!ok) {
+                          lastLoadError = "COKit.initializeNative returned false";
+                          return false;
+                      }
+                      coKitHandle = COKit.getCOKitHandle();
+                      if (coKitHandle == 0L) {
+                          lastLoadError = "COKit.getCOKitHandle returned 0";
+                          return false;
+                      }
+                      return true;
+                  } catch (Throwable t) {
+                      lastLoadError = "COKit init error: " + t.getMessage();
+                      return false;
+                  }
+              }
+
+              public static boolean convertToPdf(Context ctx, String inPath, String outPdf) {
+                  if (!initWithContext(ctx)) return false;
+                  boolean ok = nativeConvertToPdfWithHandle(coKitHandle, inPath, outPdf);
+                  if (!ok) {
+                      String err = nativeGetLastError();
+                      if (err != null && !err.isEmpty()) lastLoadError = err;
+                  }
+                  return ok;
+              }
+          }
+          JAVAEOF
+
+          javac --release 11 -classpath "$ANDROID_JAR" -d "$OUT_DIR" \
+            "$SRC_DIR/org/libreoffice/android/Bootstrap.java" \
+            "$SRC_DIR/org/libreoffice/kit/COKit.java" \
+            "$SRC_DIR/com/zoffice/lok/LokNativeRuntime.java"
+
+          jar cf "$GITHUB_WORKSPACE/aar_unpacked/classes.jar" -C "$OUT_DIR" .
 
           AAR_OUT="$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar"
           (cd "$GITHUB_WORKSPACE/aar_unpacked" && zip -r -9 "$AAR_OUT" . >/dev/null)
@@ -233,3 +282,7 @@ jobs:
           set -Eeuo pipefail
           gh release upload "$TAG" "$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar" \
             --repo "${{ github.repository }}" --clobber
+          {
+            echo "## COKit + Bootstrap + Handle JNI Patched in $TAG"
+            echo "Ready for Zoffice v1.1.5!"
+          } >> "$GITHUB_STEP_SUMMARY"
