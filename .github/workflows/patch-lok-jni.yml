@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   patch-jni:
-    name: Wire COKit + Bootstrap + JNI Renderer into AAR
+    name: Fix Android Assets Root + COKit + JNI Renderer
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
@@ -36,115 +36,68 @@ jobs:
             --clobber
           unzip -qo "$GITHUB_WORKSPACE/aar_work/zoffice-lok-arm64-v8a.aar" -d "$GITHUB_WORKSPACE/aar_unpacked"
 
-      - name: Compile C++ Handle-Based JNI Bridge + COKit/Bootstrap Classes
+      - name: Fix Android assets/ root layout (program, share, etc/fonts/fonts.conf)
         shell: bash
         run: |
           set -Eeuo pipefail
-          CLANGXX=$(find "${ANDROID_HOME}/ndk" -name "aarch64-linux-android26-clang++" 2>/dev/null | head -n 1 || true)
-          if [ -z "$CLANGXX" ]; then
-            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "ndk;${ANDROID_NDK_VERSION}"
-            CLANGXX="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          ASSETS="$GITHUB_WORKSPACE/aar_unpacked/assets"
+          mkdir -p "$ASSETS/program" "$ASSETS/share" "$ASSETS/etc/fonts"
+
+          # Move assets/lok/program -> assets/program and assets/lok/share -> assets/share
+          if [ -d "$ASSETS/lok/program" ]; then
+            cp -rn "$ASSETS/lok/program"/* "$ASSETS/program/" 2>/dev/null || true
           fi
+          if [ -d "$ASSETS/lok/share" ]; then
+            cp -rn "$ASSETS/lok/share"/* "$ASSETS/share/" 2>/dev/null || true
+          fi
+          rm -rf "$ASSETS/lok"
 
-          mkdir -p "$GITHUB_WORKSPACE/jni_build"
-          cat > "$GITHUB_WORKSPACE/jni_build/zoffice_lok_jni.cpp" <<'CPPEOF'
-          #include <jni.h>
-          #include <stdint.h>
-          #include <string>
-          #include <mutex>
+          # Generate Android-exact fundamentalrc (matches LibreOffice/Collabora Android assets/program/fundamentalrc)
+          cat > "$ASSETS/program/fundamentalrc" <<'RCEOF'
+          [Bootstrap]
+          LO_LIB_DIR=file://$APP_DATA_DIR/lib/
+          BRAND_BASE_DIR=file:///assets
+          BRAND_SHARE_SUBDIR=share
+          CONFIGURATION_LAYERS=xcsxcu:${BRAND_BASE_DIR}/share/registry res:${BRAND_BASE_DIR}/share/registry
+          URE_BIN_DIR=file:///assets/program
+          URE_MORE_TYPES=file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb
+          URE_MORE_SERVICES=file:///assets/program/services/services.rdb
+          RCEOF
 
-          struct _LibreOfficeKit;
-          struct _LibreOfficeKitClass;
-          struct _LibreOfficeKitDocument;
-          struct _LibreOfficeKitDocumentClass;
+          cat > "$ASSETS/program/unorc" <<'UNORCEOF'
+          [Bootstrap]
+          URE_INTERNAL_LIB_DIR=file://$APP_DATA_DIR/lib/
+          UNO_TYPES=file:///assets/program/types.rdb file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb
+          UNO_SERVICES=file:///assets/program/services.rdb file:///assets/program/services/services.rdb
+          UNORCEOF
 
-          typedef struct _LibreOfficeKit LibreOfficeKit;
-          typedef struct _LibreOfficeKitDocument LibreOfficeKitDocument;
+          cat > "$ASSETS/program/sofficerc" <<'SOFFEOF'
+          [Bootstrap]
+          Logo=1
+          NativeProgress=1
+          URE_BOOTSTRAP=file:///assets/program/fundamentalrc
+          HOME=$APP_DATA_DIR/cache
+          OSL_SOCKET_PATH=$APP_DATA_DIR/cache
+          SOFFEOF
 
-          typedef struct _LibreOfficeKitClass {
-              size_t nSize;
-              void (*destroy)(LibreOfficeKit* pThis);
-              LibreOfficeKitDocument* (*documentLoad)(LibreOfficeKit* pThis, const char* pURL);
-              char* (*getError)(LibreOfficeKit* pThis);
-              LibreOfficeKitDocument* (*documentLoadWithOptions)(LibreOfficeKit* pThis, const char* pURL, const char* pOptions);
-              void (*freeError)(char* pFree);
-          } LibreOfficeKitClass;
+          cat > "$ASSETS/etc/fonts/fonts.conf" <<'FONTSEOF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <dir>/system/fonts</dir>
+            <dir>/product/fonts</dir>
+            <cachedir>/data/local/tmp/fontconfig</cachedir>
+            <config></config>
+          </fontconfig>
+          FONTSEOF
 
-          struct _LibreOfficeKit {
-              LibreOfficeKitClass* pClass;
-          };
+          ls -la "$ASSETS" "$ASSETS/program" "$ASSETS/etc/fonts"
 
-          typedef struct _LibreOfficeKitDocumentClass {
-              size_t nSize;
-              void (*destroy)(LibreOfficeKitDocument* pThis);
-              int (*saveAs)(LibreOfficeKitDocument* pThis, const char* pUrl, const char* pFormat, const char* pFilterOptions);
-          } LibreOfficeKitDocumentClass;
-
-          struct _LibreOfficeKitDocument {
-              LibreOfficeKitDocumentClass* pClass;
-          };
-
-          static std::mutex g_mutex;
-          static std::string g_last_err;
-
-          static std::string toFileUrl(const std::string& path) {
-              if (path.rfind("file://", 0) == 0) return path;
-              return std::string("file://") + path;
-          }
-
-          extern "C" JNIEXPORT jboolean JNICALL
-          Java_com_zoffice_lok_LokNativeRuntime_nativeConvertToPdfWithHandle(
-              JNIEnv* env, jclass, jlong jHandle, jstring jInPath, jstring jOutPdf) {
-              std::lock_guard<std::mutex> lock(g_mutex);
-              LibreOfficeKit* lok = reinterpret_cast<LibreOfficeKit*>(static_cast<intptr_t>(jHandle));
-              if (!lok || !lok->pClass || !lok->pClass->documentLoad) {
-                  g_last_err = "COKit handle is null";
-                  return JNI_FALSE;
-              }
-              const char* inP = env->GetStringUTFChars(jInPath, nullptr);
-              const char* outP = env->GetStringUTFChars(jOutPdf, nullptr);
-              std::string inUrl = toFileUrl(inP ? inP : "");
-              std::string outUrl = toFileUrl(outP ? outP : "");
-              if (inP) env->ReleaseStringUTFChars(jInPath, inP);
-              if (outP) env->ReleaseStringUTFChars(jOutPdf, outP);
-
-              LibreOfficeKitDocument* doc = lok->pClass->documentLoad(lok, inUrl.c_str());
-              if (!doc || !doc->pClass || !doc->pClass->saveAs) {
-                  char* err = lok->pClass->getError ? lok->pClass->getError(lok) : nullptr;
-                  g_last_err = err ? err : "documentLoad returned null";
-                  if (err && lok->pClass->freeError) lok->pClass->freeError(err);
-                  return JNI_FALSE;
-              }
-              int ok = doc->pClass->saveAs(doc, outUrl.c_str(), "pdf", nullptr);
-              if (!ok) {
-                  char* err = lok->pClass->getError ? lok->pClass->getError(lok) : nullptr;
-                  g_last_err = err ? err : "saveAs(pdf) failed";
-                  if (err && lok->pClass->freeError) lok->pClass->freeError(err);
-              } else {
-                  g_last_err.clear();
-              }
-              if (doc->pClass->destroy) doc->pClass->destroy(doc);
-              return ok ? JNI_TRUE : JNI_FALSE;
-          }
-
-          extern "C" JNIEXPORT jstring JNICALL
-          Java_com_zoffice_lok_LokNativeRuntime_nativeGetLastError(JNIEnv* env, jclass) {
-              std::lock_guard<std::mutex> lock(g_mutex);
-              return env->NewStringUTF(g_last_err.c_str());
-          }
-          CPPEOF
-
-          "$CLANGXX" -shared -fPIC -O2 -std=c++17 \
-            "$GITHUB_WORKSPACE/jni_build/zoffice_lok_jni.cpp" \
-            -o "$GITHUB_WORKSPACE/aar_unpacked/jni/arm64-v8a/libzoffice_lok_jni.so" \
-            -llog
-
-          # Compile COKit + Bootstrap + LokNativeRuntime into classes.jar
+      - name: Update LokNativeRuntime.java (clean COKit init without duplicate Bootstrap.setup)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
           ANDROID_JAR=$(find "${ANDROID_HOME}/platforms" -name "android.jar" | sort -V | tail -n 1)
-          echo "Using android.jar: $ANDROID_JAR"
-
           SRC_DIR="$GITHUB_WORKSPACE/java_src"
           OUT_DIR="$GITHUB_WORKSPACE/classes_out"
           mkdir -p "$SRC_DIR/org/libreoffice/android" "$SRC_DIR/org/libreoffice/kit" "$SRC_DIR/com/zoffice/lok" "$OUT_DIR"
@@ -177,14 +130,12 @@ jobs:
           package com.zoffice.lok;
 
           import android.content.Context;
-          import org.libreoffice.android.Bootstrap;
           import org.libreoffice.kit.COKit;
 
           public final class LokNativeRuntime {
               public static final String ABI = "arm64-v8a";
               public static final String ENGINE_LIB = "lo-native-code";
               public static final String JNI_LIB = "zoffice_lok_jni";
-              public static final String ASSETS_PREFIX = "lok";
 
               private static volatile boolean loaded = false;
               private static volatile boolean jniReady = false;
@@ -232,7 +183,7 @@ jobs:
                       String dataDir = ctx.getApplicationInfo().dataDir;
                       String cacheDir = ctx.getCacheDir().getCanonicalPath();
                       String apkFile = ctx.getPackageResourcePath();
-                      try { Bootstrap.setup(dataDir, cacheDir, apkFile); } catch (Throwable ignored) {}
+                      try { COKit.putenv("FONTCONFIG_FILE=/assets/etc/fonts/fonts.conf"); } catch (Throwable ignored) {}
                       boolean ok = COKit.initializeNative(dataDir, cacheDir, apkFile, ctx.getAssets());
                       if (!ok) {
                           lastLoadError = "COKit.initializeNative returned false";
@@ -283,6 +234,5 @@ jobs:
           gh release upload "$TAG" "$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar" \
             --repo "${{ github.repository }}" --clobber
           {
-            echo "## COKit + Bootstrap + Handle JNI Patched in $TAG"
-            echo "Ready for Zoffice v1.1.5!"
+            echo "## Android assets/ root + fonts.conf + COKit patched in $TAG"
           } >> "$GITHUB_STEP_SUMMARY"
