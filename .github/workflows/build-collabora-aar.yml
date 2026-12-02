@@ -27,6 +27,12 @@ jobs:
       BUILD_JOBS: "2"
 
     steps:
+      - name: Set up JDK 21 (Required by AGP 9.x)
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
       - name: Initialize paths & free disk space
         shell: bash
         run: |
@@ -51,6 +57,7 @@ jobs:
             libpam0g-dev libssl-dev zstd zip unzip
           node -v
           npm -v
+          java -version
 
       - name: Ensure Android SDK & NDK 29.0.14206865
         shell: bash
@@ -59,6 +66,12 @@ jobs:
           : "${ANDROID_HOME:?ANDROID_HOME is not set}"
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}" || \
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
             "platforms;android-35" \
@@ -127,7 +140,14 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd "$MONOREPO/android"
-          ./gradlew :lib:assembleRelease --no-daemon --stacktrace 2>&1 | tee -a "$BUILD_LOG"
+
+          # Ensure Gradle is online and uses clean JDK 21 truststore
+          if [ -f gradle.properties ]; then
+            sed -i '/offline/d' gradle.properties || true
+          fi
+          curl -fsSLI https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.11.0/gson-2.11.0.pom | head -n 5
+
+          ./gradlew :lib:assembleRelease --no-daemon --refresh-dependencies --stacktrace 2>&1 | tee -a "$BUILD_LOG"
 
           AAR_FOUND=$(find "$MONOREPO/android/lib/build/outputs/aar" -name "*.aar" | head -n 1 || true)
           if [ -z "$AAR_FOUND" ]; then
