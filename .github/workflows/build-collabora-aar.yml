@@ -120,6 +120,9 @@ jobs:
           ARCHIVE="$GITHUB_WORKSPACE/artifact/zoffice-libreoffice-engine-arm64-v8a.tar.zst"
           tar --zstd -xf "$ARCHIVE" -C "$MONOREPO"
           rm -f "$ARCHIVE"
+          mkdir -p "$MONOREPO/engine/android/jniLibs/arm64-v8a"
+          cp -f "$MONOREPO/engine/android/obj/local/arm64-v8a"/*.so "$MONOREPO/engine/android/jniLibs/arm64-v8a/"
+          ls -lh "$MONOREPO/engine/android/jniLibs/arm64-v8a/"
           df -h
 
       - name: Configure & compile Collabora Online Android (browser + native bridge)
