@@ -1,0 +1,235 @@
+name: Patch LibreOfficeKit JNI (Fast 45s AAR-Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to patch in-place"
+        required: false
+        default: "lok-v1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  patch-jni:
+    name: Inspect Symbols & Patch libzoffice_lok_jni.so
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    env:
+      ANDROID_NDK_VERSION: "29.0.14206865"
+
+    steps:
+      - name: Download existing zoffice-lok-arm64-v8a.aar (5s, no tar.zst)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'lok-v1.0' }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/aar_work"
+          gh release download "$TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern "zoffice-lok-arm64-v8a.aar" \
+            --dir "$GITHUB_WORKSPACE/aar_work" \
+            --clobber
+          unzip -qo "$GITHUB_WORKSPACE/aar_work/zoffice-lok-arm64-v8a.aar" -d "$GITHUB_WORKSPACE/aar_unpacked"
+          ls -lh "$GITHUB_WORKSPACE/aar_unpacked/jni/arm64-v8a/"
+
+      - name: Inspect exported LOK symbols in liblo-native-code.so
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SO="$GITHUB_WORKSPACE/aar_unpacked/jni/arm64-v8a/liblo-native-code.so"
+          nm -D --defined-only "$SO" | grep -iE 'libreofficekit|lok_init|lok_|Java_org_libreoffice|Java_com_collabora|lo_initialize' | head -n 80 > "$GITHUB_WORKSPACE/lok_symbols.txt" || true
+          echo "=== Exported LOK / JNI Symbols (first 80) ==="
+          cat "$GITHUB_WORKSPACE/lok_symbols.txt"
+          {
+            echo "## Exported LOK / Android JNI Symbols in liblo-native-code.so"
+            echo '```text'
+            if [ -s "$GITHUB_WORKSPACE/lok_symbols.txt" ]; then
+              cat "$GITHUB_WORKSPACE/lok_symbols.txt"
+            else
+              echo "(No matching lok/Java symbols found — listing first 50 dynamic exports)"
+              nm -D --defined-only "$SO" | head -n 50
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile updated libzoffice_lok_jni.so (probing all LOK C hooks)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          CLANGXX=$(find "${ANDROID_HOME}/ndk" -name "aarch64-linux-android26-clang++" 2>/dev/null | head -n 1 || true)
+          if [ -z "$CLANGXX" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "ndk;${ANDROID_NDK_VERSION}"
+            CLANGXX="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/jni_build"
+          cat > "$GITHUB_WORKSPACE/jni_build/zoffice_lok_jni.cpp" <<'CPPEOF'
+          #include <jni.h>
+          #include <dlfcn.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <string>
+          #include <mutex>
+
+          struct _LibreOfficeKit;
+          struct _LibreOfficeKitClass;
+          struct _LibreOfficeKitDocument;
+          struct _LibreOfficeKitDocumentClass;
+
+          typedef struct _LibreOfficeKit LibreOfficeKit;
+          typedef struct _LibreOfficeKitDocument LibreOfficeKitDocument;
+
+          typedef struct _LibreOfficeKitClass {
+              size_t nSize;
+              void (*destroy)(LibreOfficeKit* pThis);
+              LibreOfficeKitDocument* (*documentLoad)(LibreOfficeKit* pThis, const char* pURL);
+              char* (*getError)(LibreOfficeKit* pThis);
+              LibreOfficeKitDocument* (*documentLoadWithOptions)(LibreOfficeKit* pThis, const char* pURL, const char* pOptions);
+              void (*freeError)(char* pFree);
+          } LibreOfficeKitClass;
+
+          struct _LibreOfficeKit {
+              LibreOfficeKitClass* pClass;
+          };
+
+          typedef struct _LibreOfficeKitDocumentClass {
+              size_t nSize;
+              void (*destroy)(LibreOfficeKitDocument* pThis);
+              int (*saveAs)(LibreOfficeKitDocument* pThis, const char* pUrl, const char* pFormat, const char* pFilterOptions);
+          } LibreOfficeKitDocumentClass;
+
+          struct _LibreOfficeKitDocument {
+              LibreOfficeKitDocumentClass* pClass;
+          };
+
+          typedef LibreOfficeKit* (*LokHook1Fn)(const char* install_path);
+          typedef LibreOfficeKit* (*LokHook2Fn)(const char* install_path, const char* user_profile_url);
+
+          static std::mutex g_mutex;
+          static void* g_dl = nullptr;
+          static LibreOfficeKit* g_lok = nullptr;
+          static std::string g_last_err;
+
+          static std::string toFileUrl(const std::string& path) {
+              if (path.rfind("file://", 0) == 0) return path;
+              return std::string("file://") + path;
+          }
+
+          static void* findSym(const char* name) {
+              void* s = dlsym(g_dl, name);
+              if (!s) s = dlsym(RTLD_DEFAULT, name);
+              return s;
+          }
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_zoffice_lok_LokNativeRuntime_nativeInit(JNIEnv* env, jclass, jstring jProgramDir, jstring jUserProfile) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              if (g_lok != nullptr) return JNI_TRUE;
+
+              const char* prog = env->GetStringUTFChars(jProgramDir, nullptr);
+              const char* prof = jUserProfile ? env->GetStringUTFChars(jUserProfile, nullptr) : nullptr;
+              std::string progStr = prog ? prog : "";
+              std::string profStr = prof ? prof : "";
+              if (prog) env->ReleaseStringUTFChars(jProgramDir, prog);
+              if (prof) env->ReleaseStringUTFChars(jUserProfile, prof);
+
+              if (!g_dl) {
+                  g_dl = dlopen("liblo-native-code.so", RTLD_NOW | RTLD_GLOBAL);
+                  if (!g_dl) {
+                      const char* e = dlerror();
+                      g_last_err = e ? e : "dlopen(liblo-native-code.so) failed";
+                      return JNI_FALSE;
+                  }
+              }
+
+              const char* hook2Names[] = {"libreofficekit_hook_2", "lok_init_2"};
+              for (const char* nm : hook2Names) {
+                  LokHook2Fn fn2 = (LokHook2Fn)findSym(nm);
+                  if (fn2) {
+                      g_lok = fn2(progStr.c_str(), profStr.empty() ? nullptr : toFileUrl(profStr).c_str());
+                      if (g_lok) break;
+                  }
+              }
+              if (!g_lok) {
+                  const char* hook1Names[] = {"libreofficekit_hook", "lok_init"};
+                  for (const char* nm : hook1Names) {
+                      LokHook1Fn fn1 = (LokHook1Fn)findSym(nm);
+                      if (fn1) {
+                          g_lok = fn1(progStr.c_str());
+                          if (g_lok) break;
+                      }
+                  }
+              }
+              if (!g_lok) {
+                  g_last_err = "No LOK C hook found (check lok_symbols.txt in GitHub Summary)";
+                  return JNI_FALSE;
+              }
+              g_last_err.clear();
+              return JNI_TRUE;
+          }
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_zoffice_lok_LokNativeRuntime_nativeConvertToPdf(JNIEnv* env, jclass, jstring jInPath, jstring jOutPdf) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              if (!g_lok || !g_lok->pClass || !g_lok->pClass->documentLoad) {
+                  g_last_err = "LOK not initialized";
+                  return JNI_FALSE;
+              }
+              const char* inP = env->GetStringUTFChars(jInPath, nullptr);
+              const char* outP = env->GetStringUTFChars(jOutPdf, nullptr);
+              std::string inUrl = toFileUrl(inP ? inP : "");
+              std::string outUrl = toFileUrl(outP ? outP : "");
+              if (inP) env->ReleaseStringUTFChars(jInPath, inP);
+              if (outP) env->ReleaseStringUTFChars(jOutPdf, outP);
+
+              LibreOfficeKitDocument* doc = g_lok->pClass->documentLoad(g_lok, inUrl.c_str());
+              if (!doc || !doc->pClass || !doc->pClass->saveAs) {
+                  char* err = g_lok->pClass->getError ? g_lok->pClass->getError(g_lok) : nullptr;
+                  g_last_err = err ? err : "documentLoad returned null";
+                  if (err && g_lok->pClass->freeError) g_lok->pClass->freeError(err);
+                  return JNI_FALSE;
+              }
+              int ok = doc->pClass->saveAs(doc, outUrl.c_str(), "pdf", nullptr);
+              if (!ok) {
+                  char* err = g_lok->pClass->getError ? g_lok->pClass->getError(g_lok) : nullptr;
+                  g_last_err = err ? err : "saveAs(pdf) failed";
+                  if (err && g_lok->pClass->freeError) g_lok->pClass->freeError(err);
+              } else {
+                  g_last_err.clear();
+              }
+              if (doc->pClass->destroy) doc->pClass->destroy(doc);
+              return ok ? JNI_TRUE : JNI_FALSE;
+          }
+
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_zoffice_lok_LokNativeRuntime_nativeGetLastError(JNIEnv* env, jclass) {
+              std::lock_guard<std::mutex> lock(g_mutex);
+              return env->NewStringUTF(g_last_err.c_str());
+          }
+          CPPEOF
+
+          "$CLANGXX" -shared -fPIC -O2 -std=c++17 \
+            "$GITHUB_WORKSPACE/jni_build/zoffice_lok_jni.cpp" \
+            -o "$GITHUB_WORKSPACE/aar_unpacked/jni/arm64-v8a/libzoffice_lok_jni.so" \
+            -ldl -llog
+
+          AAR_OUT="$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar"
+          (cd "$GITHUB_WORKSPACE/aar_unpacked" && zip -r -9 "$AAR_OUT" . >/dev/null)
+          ls -lh "$AAR_OUT"
+
+      - name: Update Release AAR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'lok-v1.0' }}
+        run: |
+          set -Eeuo pipefail
+          gh release upload "$TAG" "$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar" \
+            --repo "${{ github.repository }}" --clobber
