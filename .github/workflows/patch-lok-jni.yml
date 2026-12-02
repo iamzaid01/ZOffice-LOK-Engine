@@ -33,7 +33,7 @@ jobs:
             --clobber
           unzip -qo "$GITHUB_WORKSPACE/aar_work/zoffice-lok-arm64-v8a.aar" -d "$GITHUB_WORKSPACE/aar_unpacked"
 
-      - name: Sparse-checkout official engine/android/Bootstrap from CollaboraOnline/online.mirror (2s)
+      - name: Sparse-checkout official android folders from CollaboraOnline/online.mirror
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -41,20 +41,30 @@ jobs:
             https://github.com/CollaboraOnline/online.mirror.git \
             "$GITHUB_WORKSPACE/co_bootstrap"
           cd "$GITHUB_WORKSPACE/co_bootstrap"
-          git sparse-checkout set engine/android/Bootstrap/src
-          echo "=== Official Collabora Bootstrap Java files ==="
-          find engine/android/Bootstrap/src -name "*.java" | sort | tee "$GITHUB_WORKSPACE/co_java_files.txt"
+          git sparse-checkout set android engine/android
+
+          COKIT_FILE=$(find . -type f -name "COKit.java" | head -n 1 || true)
+          BOOT_FILE=$(find . -type f -name "Bootstrap.java" | head -n 1 || true)
+          echo "Found COKit.java: $COKIT_FILE"
+          echo "Found Bootstrap.java: $BOOT_FILE"
+
+          if [ -z "$COKIT_FILE" ]; then
+            echo "Listing all .java files under android/ and engine/android/:"
+            find . -name "*.java" | head -n 60
+            exit 1
+          fi
+
+          COKIT_ROOT=$(dirname "$(dirname "$(dirname "$(dirname "$COKIT_FILE")")")")
+          echo "COKIT_ROOT=$GITHUB_WORKSPACE/co_bootstrap/$COKIT_ROOT" >> "$GITHUB_ENV"
 
           {
-            echo "## Official Collabora COKit.java & Bootstrap.java"
+            echo "## Official Collabora COKit.java"
             echo '```java'
-            if [ -f "engine/android/Bootstrap/src/org/libreoffice/kit/COKit.java" ]; then
-              cat engine/android/Bootstrap/src/org/libreoffice/kit/COKit.java
-            fi
+            cat "$COKIT_FILE"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Compile official Collabora Bootstrap + LokNativeRuntime into classes.jar
+      - name: Compile official Collabora COKit/Bootstrap + LokNativeRuntime into classes.jar
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -63,9 +73,17 @@ jobs:
 
           SRC_DIR="$GITHUB_WORKSPACE/java_src"
           OUT_DIR="$GITHUB_WORKSPACE/classes_out"
-          mkdir -p "$SRC_DIR/com/zoffice/lok" "$OUT_DIR"
+          mkdir -p "$SRC_DIR/com/zoffice/lok" "$SRC_DIR/org/libreoffice/kit" "$SRC_DIR/org/libreoffice/android" "$OUT_DIR"
 
-          cp -r "$GITHUB_WORKSPACE/co_bootstrap/engine/android/Bootstrap/src"/* "$SRC_DIR/"
+          if [ -d "$COKIT_ROOT/org/libreoffice/kit" ]; then
+            cp "$COKIT_ROOT/org/libreoffice/kit"/*.java "$SRC_DIR/org/libreoffice/kit/"
+          fi
+          if [ -d "$COKIT_ROOT/org/libreoffice/android" ]; then
+            cp "$COKIT_ROOT/org/libreoffice/android"/*.java "$SRC_DIR/org/libreoffice/android/"
+          else
+            BOOT_FILE=$(find "$GITHUB_WORKSPACE/co_bootstrap" -type f -name "Bootstrap.java" | head -n 1 || true)
+            [ -n "$BOOT_FILE" ] && cp "$BOOT_FILE" "$SRC_DIR/org/libreoffice/android/"
+          fi
 
           cat > "$SRC_DIR/com/zoffice/lok/LokNativeRuntime.java" <<'JAVAEOF'
           package com.zoffice.lok;
@@ -186,6 +204,8 @@ jobs:
           JAVAEOF
 
           find "$SRC_DIR" -name "*.java" > "$GITHUB_WORKSPACE/sources.list"
+          echo "Compiling Java sources:"
+          cat "$GITHUB_WORKSPACE/sources.list"
           javac --release 11 -classpath "$ANDROID_JAR" -d "$OUT_DIR" @"$GITHUB_WORKSPACE/sources.list"
 
           jar cf "$GITHUB_WORKSPACE/aar_unpacked/classes.jar" -C "$OUT_DIR" .
