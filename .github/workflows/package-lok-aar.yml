@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   package-aar:
-    name: Package zoffice-lok-arm64-v8a.aar (with JNI Renderer)
+    name: Package zoffice-lok-arm64-v8a.aar (with JNI Renderer & All .so Deps)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
 
@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd zip unzip default-jdk-headless
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd zip unzip default-jdk-headless binutils
           df -h
 
       - name: Ensure Android NDK clang++ is available for JNI bridge
@@ -243,48 +243,67 @@ jobs:
             -ldl -llog
           ls -lh "$GITHUB_WORKSPACE/jni_build/libzoffice_lok_jni.so"
 
-      - name: Build trimmed zoffice-lok-arm64-v8a.aar (with JNI bridge)
+      - name: Build trimmed zoffice-lok-arm64-v8a.aar (resolving ALL NEEDED .so deps)
         shell: bash
         run: |
           set -Eeuo pipefail
           EXT="$GITHUB_WORKSPACE/extracted/engine"
           AAR_DIR="$GITHUB_WORKSPACE/aar_stage"
-          mkdir -p "$AAR_DIR/jni/arm64-v8a" "$AAR_DIR/assets/lok/program" "$AAR_DIR/assets/lok/share" "$AAR_DIR/java_src/com/zoffice/lok" "$AAR_DIR/classes_out"
+          JNI_OUT="$AAR_DIR/jni/arm64-v8a"
+          mkdir -p "$JNI_OUT" "$AAR_DIR/assets/lok/program" "$AAR_DIR/assets/lok/share" "$AAR_DIR/java_src/com/zoffice/lok" "$AAR_DIR/classes_out"
 
-          # 1. Copy native ARM64 libraries + our JNI bridge + libc++_shared.so
-          cp "$EXT/android/obj/local/arm64-v8a"/*.so "$AAR_DIR/jni/arm64-v8a/"
-          cp "$GITHUB_WORKSPACE/jni_build/libzoffice_lok_jni.so" "$AAR_DIR/jni/arm64-v8a/"
-          test -f "$AAR_DIR/jni/arm64-v8a/liblo-native-code.so"
+          # 1. Copy primary ARM64 libraries + our JNI bridge
+          cp "$EXT/android/obj/local/arm64-v8a"/*.so "$JNI_OUT/"
+          cp "$GITHUB_WORKSPACE/jni_build/libzoffice_lok_jni.so" "$JNI_OUT/"
+          test -f "$JNI_OUT/liblo-native-code.so"
 
-          if [ ! -f "$AAR_DIR/jni/arm64-v8a/libc++_shared.so" ]; then
+          # 2. Recursively inspect readelf -d NEEDED libraries and copy ALL sibling .so from instdir/program & NDK!
+          echo "=== Direct NEEDED libraries of liblo-native-code.so ==="
+          readelf -d "$JNI_OUT/liblo-native-code.so" | grep NEEDED | tee "$GITHUB_WORKSPACE/needed_libs.txt" || true
+
+          for pass in 1 2 3; do
+            for sofile in "$JNI_OUT"/*.so; do
+              for need in $(readelf -d "$sofile" 2>/dev/null | grep NEEDED | sed -E 's/.*\[([^]]+)\].*/\1/'); do
+                # Skip standard Android system libraries
+                case "$need" in
+                  libc.so|libm.so|libdl.so|liblog.so|libz.so|libandroid.so|libEGL.so|libGLES*.so|libjnigraphics.so|libOpenSLES.so)
+                    continue ;;
+                esac
+                if [ ! -f "$JNI_OUT/$need" ]; then
+                  FOUND=$(find "$EXT/instdir" "$EXT/android" "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android" -name "$need" 2>/dev/null | head -n 1 || true)
+                  if [ -n "$FOUND" ]; then
+                    echo "Bundling NEEDED dependency: $need <- $FOUND"
+                    cp -L "$FOUND" "$JNI_OUT/$need"
+                  fi
+                fi
+              done
+            done
+          done
+
+          # Always ensure libc++_shared.so is present
+          if [ ! -f "$JNI_OUT/libc++_shared.so" ]; then
             CXX_SO=$(find "$NDK_PATH" -path "*/aarch64-linux-android/libc++_shared.so" 2>/dev/null | head -n 1 || true)
             if [ -n "$CXX_SO" ]; then
-              cp "$CXX_SO" "$AAR_DIR/jni/arm64-v8a/"
+              cp -L "$CXX_SO" "$JNI_OUT/"
             fi
           fi
 
           STRIP_BIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           if [ -x "$STRIP_BIN" ]; then
-            "$STRIP_BIN" --strip-unneeded "$AAR_DIR/jni/arm64-v8a"/*.so || true
+            "$STRIP_BIN" --strip-unneeded "$JNI_OUT"/*.so || true
           fi
 
-          # 2. Copy ONLY essential LibreOffice runtime assets (trims APK from 250 MB down to ~80-110 MB!)
+          echo "=== Final jni/arm64-v8a contents ==="
+          ls -lh "$JNI_OUT" | tee "$GITHUB_WORKSPACE/jni_contents.txt"
+
+          # 3. Copy ONLY essential LibreOffice runtime assets (trims APK from 250 MB down to ~80-110 MB!)
           if [ -d "$EXT/instdir/program" ]; then
-            find "$EXT/instdir/program" -maxdepth 2 -type f \( \
-              -name "*.rdb" -o -name "*rc" -o -name "*.ini" -o -name "*.res" -o -name "*.dat" -o -name "*.xcd" \
-            \) -exec cp --parents {} "$AAR_DIR/assets/lok/" \; 2>/dev/null || true
-            # Flatten into assets/lok/program
-            if [ -d "$AAR_DIR/assets/lok/$EXT/instdir/program" ]; then
-              cp -r "$AAR_DIR/assets/lok/$EXT/instdir/program"/* "$AAR_DIR/assets/lok/program/" || true
-              rm -rf "$AAR_DIR/assets/lok/home" "$AAR_DIR/assets/lok/github" || true
-            else
-              for f in "$EXT/instdir/program"/*.rdb "$EXT/instdir/program"/*rc "$EXT/instdir/program"/*.ini; do
-                [ -f "$f" ] && cp "$f" "$AAR_DIR/assets/lok/program/" || true
-              done
-              [ -d "$EXT/instdir/program/types" ] && cp -r "$EXT/instdir/program/types" "$AAR_DIR/assets/lok/program/" || true
-              [ -d "$EXT/instdir/program/services" ] && cp -r "$EXT/instdir/program/services" "$AAR_DIR/assets/lok/program/" || true
-              [ -d "$EXT/instdir/program/resource" ] && cp -r "$EXT/instdir/program/resource" "$AAR_DIR/assets/lok/program/" || true
-            fi
+            for f in "$EXT/instdir/program"/*.rdb "$EXT/instdir/program"/*rc "$EXT/instdir/program"/*.ini; do
+              [ -f "$f" ] && cp "$f" "$AAR_DIR/assets/lok/program/" || true
+            done
+            for sub in types services resource; do
+              [ -d "$EXT/instdir/program/$sub" ] && cp -r "$EXT/instdir/program/$sub" "$AAR_DIR/assets/lok/program/" || true
+            done
           fi
           if [ -d "$EXT/instdir/share" ]; then
             for sub in registry filter fingerprint; do
@@ -296,10 +315,9 @@ jobs:
               [ -d "$EXT/instdir/share/config/soffice.cfg" ] && cp -r "$EXT/instdir/share/config/soffice.cfg" "$AAR_DIR/assets/lok/share/config/" || true
             fi
           fi
-          # Guarantee zero stray .so/.a/debug files in assets
           find "$AAR_DIR/assets/lok" -type f \( -name "*.so" -o -name "*.a" -o -name "*.o" -o -name "*.pdb" \) -delete || true
 
-          # 3. Compile LokNativeRuntime.java with JNI declarations into classes.jar
+          # 4. Compile LokNativeRuntime.java with JNI + lastLoadError diagnostics
           cat > "$AAR_DIR/java_src/com/zoffice/lok/LokNativeRuntime.java" <<'JAVAEOF'
           package com.zoffice.lok;
 
@@ -311,25 +329,35 @@ jobs:
 
               private static volatile boolean loaded = false;
               private static volatile boolean jniReady = false;
+              private static volatile String lastLoadError = "";
 
               public static native boolean nativeInit(String loProgramDir, String userProfileDir);
               public static native boolean nativeConvertToPdf(String inputPath, String outputPdfPath);
               public static native String nativeGetLastError();
 
+              public static String getLastLoadError() {
+                  return lastLoadError;
+              }
+
               public static synchronized boolean ensureLoaded() {
                   if (loaded) return true;
                   try {
-                      try { System.loadLibrary("c++_shared"); } catch (Throwable ignored) {}
+                      String[] preloads = {"c++_shared", "nspr4", "plc4", "plds4", "nssutil3", "nss3", "smime3", "softokn3", "freebl3"};
+                      for (String lib : preloads) {
+                          try { System.loadLibrary(lib); } catch (Throwable ignored) {}
+                      }
                       System.loadLibrary(ENGINE_LIB);
                       try {
                           System.loadLibrary(JNI_LIB);
                           jniReady = true;
-                      } catch (Throwable ignored) {
+                      } catch (Throwable jt) {
                           jniReady = false;
+                          lastLoadError = "JNI load error: " + jt.getMessage();
                       }
                       loaded = true;
                   } catch (Throwable t) {
                       loaded = false;
+                      lastLoadError = t.getClass().getSimpleName() + ": " + t.getMessage();
                   }
                   return loaded;
               }
@@ -344,7 +372,7 @@ jobs:
           jar cf "$AAR_DIR/classes.jar" -C "$AAR_DIR/classes_out" .
           rm -rf "$AAR_DIR/java_src" "$AAR_DIR/classes_out"
 
-          # 4. AndroidManifest.xml & R.txt
+          # 5. AndroidManifest.xml & R.txt
           cat > "$AAR_DIR/AndroidManifest.xml" <<'XMLEOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -354,7 +382,7 @@ jobs:
           XMLEOF
           : > "$AAR_DIR/R.txt"
 
-          # 5. Zip into zoffice-lok-arm64-v8a.aar
+          # 6. Zip into zoffice-lok-arm64-v8a.aar
           AAR_OUT="$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar"
           (cd "$AAR_DIR" && zip -r -9 "$AAR_OUT" AndroidManifest.xml classes.jar R.txt jni assets >/dev/null)
           sha256sum "$AAR_OUT" > "$GITHUB_WORKSPACE/zoffice-lok-sha256.txt"
@@ -380,18 +408,22 @@ jobs:
               "$GITHUB_WORKSPACE/zoffice-lok-sha256.txt" \
               --repo "${{ github.repository }}" \
               --title "Zoffice LibreOfficeKit Engine ($TAG)" \
-              --notes "Trimmed ARM64 LibreOfficeKit engine AAR with C++ JNI PDF/Page renderer."
+              --notes "Trimmed ARM64 LibreOfficeKit engine AAR with C++ JNI PDF/Page renderer and all NEEDED .so dependencies."
           fi
 
           DL_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/zoffice-lok-arm64-v8a.aar"
           AAR_SIZE=$(du -h "$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar" | cut -f1)
           {
-            echo "## zoffice-lok-arm64-v8a.aar Ready (JNI Renderer Included)"
+            echo "## zoffice-lok-arm64-v8a.aar Ready (JNI Renderer + All .so Deps)"
             echo "- Release Tag: \`$TAG\`"
             echo "- AAR Size: \`$AAR_SIZE\`"
-            echo "- Direct AAR URL:"
+            echo "### NEEDED libs of liblo-native-code.so"
             echo '```text'
-            echo "$DL_URL"
+            cat "$GITHUB_WORKSPACE/needed_libs.txt"
+            echo '```'
+            echo "### Bundled jni/arm64-v8a"
+            echo '```text'
+            cat "$GITHUB_WORKSPACE/jni_contents.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
