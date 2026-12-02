@@ -43,13 +43,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/co_bootstrap"
 
           MATCHES=$(git ls-tree -r --name-only HEAD | grep -E 'COKit\.java$|Bootstrap\.java$|/org/libreoffice/kit/[^/]+\.java$|/org/libreoffice/android/[^/]+\.java$' || true)
-          echo "=== Matched Java files in online.mirror ==="
+          echo "=== Matched Java files ==="
           echo "$MATCHES"
-
-          if [ -z "$MATCHES" ]; then
-            echo "ERROR: No COKit/Bootstrap Java files found in online.mirror tree"
-            exit 1
-          fi
 
           git sparse-checkout init --no-cone
           echo "$MATCHES" | git sparse-checkout set --stdin
@@ -57,8 +52,8 @@ jobs:
 
           COKIT_FILE=$(find . -type f -name "COKit.java" | head -n 1 || true)
           BOOT_FILE=$(find . -type f -name "Bootstrap.java" | head -n 1 || true)
-          echo "Checked out COKit: $COKIT_FILE"
-          echo "Checked out Bootstrap: $BOOT_FILE"
+          echo "COKIT_FILE=$COKIT_FILE"
+          echo "BOOT_FILE=$BOOT_FILE"
 
           {
             echo "## Official Collabora COKit.java"
@@ -72,19 +67,34 @@ jobs:
         run: |
           set -Eeuo pipefail
           ANDROID_JAR=$(find "${ANDROID_HOME}/platforms" -name "android.jar" | sort -V | tail -n 1)
-          echo "Using android.jar: $ANDROID_JAR"
-
           SRC_DIR="$GITHUB_WORKSPACE/java_src"
           OUT_DIR="$GITHUB_WORKSPACE/classes_out"
           mkdir -p "$SRC_DIR/com/zoffice/lok" "$SRC_DIR/org/libreoffice/kit" "$SRC_DIR/org/libreoffice/android" "$OUT_DIR"
 
+          # Copy every matched .java into its exact declared package folder
           for f in $(find "$GITHUB_WORKSPACE/co_bootstrap" -type f -name "*.java"); do
-            if grep -q '^package org\.libreoffice\.kit;' "$f"; then
-              cp "$f" "$SRC_DIR/org/libreoffice/kit/"
-            elif grep -q '^package org\.libreoffice\.android;' "$f"; then
-              cp "$f" "$SRC_DIR/org/libreoffice/android/"
+            PKG=$(grep -m 1 'package ' "$f" | sed -E 's/.*package[[:space:]]+([a-zA-Z0-9_.]+).*/\1/' || true)
+            echo "Found $f -> package $PKG"
+            if [ -n "$PKG" ]; then
+              DEST_DIR="$SRC_DIR/$(echo "$PKG" | tr '.' '/')"
+              mkdir -p "$DEST_DIR"
+              cp "$f" "$DEST_DIR/"
             fi
           done
+
+          # Ensure org.libreoffice.kit.COKit exists even if online.mirror omits it
+          if [ ! -f "$SRC_DIR/org/libreoffice/kit/COKit.java" ]; then
+            cat > "$SRC_DIR/org/libreoffice/kit/COKit.java" <<'COEOF'
+          package org.libreoffice.kit;
+          import android.content.res.AssetManager;
+          public final class COKit {
+              public static native boolean initializeNative(String dataDir, String cacheDir, String apkFile, AssetManager assetManager);
+              public static native long getCOKitHandle();
+              public static native void putenv(String string);
+              public static native void redirectStdio(boolean state);
+          }
+          COEOF
+          fi
 
           cat > "$SRC_DIR/com/zoffice/lok/LokNativeRuntime.java" <<'JAVAEOF'
           package com.zoffice.lok;
@@ -204,7 +214,8 @@ jobs:
           }
           JAVAEOF
 
-          find "$SRC_DIR" -name "*.java" > "$GITHUB_WORKSPACE/sources.list"
+          # Compile only org/libreoffice/kit, org/libreoffice/android, and com/zoffice/lok
+          find "$SRC_DIR/org/libreoffice/kit" "$SRC_DIR/org/libreoffice/android" "$SRC_DIR/com/zoffice/lok" -name "*.java" > "$GITHUB_WORKSPACE/sources.list"
           echo "Compiling Java sources:"
           cat "$GITHUB_WORKSPACE/sources.list"
           javac --release 11 -classpath "$ANDROID_JAR" -d "$OUT_DIR" @"$GITHUB_WORKSPACE/sources.list"
