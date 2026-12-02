@@ -20,7 +20,7 @@ jobs:
   package-aar:
     name: Package zoffice-lok-arm64-v8a.aar (with JNI Renderer & All .so Deps)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
 
     env:
       ANDROID_NDK_VERSION: "29.0.14206865"
@@ -30,8 +30,7 @@ jobs:
         shell: bash
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd zip unzip default-jdk-headless binutils
+          which javac jar zstd zip unzip readelf
           df -h
 
       - name: Ensure Android NDK clang++ is available for JNI bridge
