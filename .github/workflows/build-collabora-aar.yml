@@ -1,0 +1,187 @@
+name: Build Full Collabora Office AAR (LOActivity - arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Optional: Run ID of build-lok-engine.yml (leave blank for latest green run)"
+        required: false
+        default: ""
+      release_tag:
+        description: "GitHub Release tag for the full Collabora LOActivity AAR"
+        required: false
+        default: "collabora-v1.0"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build-collabora-aar:
+    name: Build Full Collabora Office LOActivity AAR (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      ANDROID_NDK_VERSION: "29.0.14206865"
+      BUILD_JOBS: "2"
+
+    steps:
+      - name: Initialize paths & free disk space
+        shell: bash
+        run: |
+          echo "MONOREPO=$GITHUB_WORKSPACE/collabora-office" >> "$GITHUB_ENV"
+          echo "BUILD_LOG=$GITHUB_WORKSPACE/collabora-aar-build.log" >> "$GITHUB_ENV"
+          : > "$GITHUB_WORKSPACE/collabora-aar-build.log"
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Collabora Online Android build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            autoconf automake libtool pkg-config python3-polib python3-lxml \
+            libpoco-dev libzstd-dev libcap-dev libpng-dev libcppunit-dev \
+            libpam0g-dev libssl-dev zstd zip unzip
+          node -v
+          npm -v
+
+      - name: Ensure Android SDK & NDK 29.0.14206865
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          : "${ANDROID_HOME:?ANDROID_HOME is not set}"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Clone CollaboraOnline/online.mirror monorepo
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git clone --depth 1 \
+            https://github.com/CollaboraOnline/online.mirror.git \
+            "$MONOREPO"
+
+      - name: Download & restore prebuilt 2h 5m LibreOffice engine artifact (zero engine recompile)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
+        run: |
+          set -Eeuo pipefail
+          RUN_ID="$INPUT_RUN_ID"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow "build-lok-engine.yml" \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId')
+          fi
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "ERROR: Could not find a successful build-lok-engine.yml run."
+            exit 1
+          fi
+          echo "Restoring prebuilt engine from run ID: $RUN_ID"
+          mkdir -p "$GITHUB_WORKSPACE/artifact"
+          gh run download "$RUN_ID" \
+            --repo "${{ github.repository }}" \
+            --name "ZOffice-LibreOffice-Engine-arm64-v8a" \
+            --dir "$GITHUB_WORKSPACE/artifact"
+
+          ARCHIVE="$GITHUB_WORKSPACE/artifact/zoffice-libreoffice-engine-arm64-v8a.tar.zst"
+          tar --zstd -xf "$ARCHIVE" -C "$MONOREPO"
+          rm -f "$ARCHIVE"
+          df -h
+
+      - name: Configure & compile Collabora Online Android (browser + native bridge)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$MONOREPO"
+          ./autogen.sh 2>&1 | tee "$BUILD_LOG"
+          ./configure \
+            --enable-androidapp \
+            --with-lo-builddir="$MONOREPO/engine" \
+            --with-lo-path="$MONOREPO/engine/instdir" \
+            --with-android-abi=arm64-v8a 2>&1 | tee -a "$BUILD_LOG"
+          make -j"$BUILD_JOBS" 2>&1 | tee -a "$BUILD_LOG"
+
+      - name: Assemble official Collabora android/lib Release AAR (LOActivity)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$MONOREPO/android"
+          ./gradlew :lib:assembleRelease --no-daemon --stacktrace 2>&1 | tee -a "$BUILD_LOG"
+
+          AAR_FOUND=$(find "$MONOREPO/android/lib/build/outputs/aar" -name "*.aar" | head -n 1 || true)
+          if [ -z "$AAR_FOUND" ]; then
+            echo "ERROR: No .aar produced under android/lib/build/outputs/aar"
+            exit 1
+          fi
+          cp "$AAR_FOUND" "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar"
+          sha256sum "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar" > "$GITHUB_WORKSPACE/zoffice-collabora-sha256.txt"
+          ls -lh "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar"
+
+      - name: Publish permanent GitHub Release (collabora-v1.0)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'collabora-v1.0' }}
+        run: |
+          set -Eeuo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar" \
+              "$GITHUB_WORKSPACE/zoffice-collabora-sha256.txt" \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar" \
+              "$GITHUB_WORKSPACE/zoffice-collabora-sha256.txt" \
+              --repo "${{ github.repository }}" \
+              --title "Zoffice Full Collabora Office AAR ($TAG)" \
+              --notes "Full offline Collabora Office Android LOActivity AAR (arm64-v8a) built on top of prebuilt LibreOffice engine."
+          fi
+
+          DL_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/zoffice-collabora-arm64-v8a.aar"
+          AAR_SIZE=$(du -h "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar" | cut -f1)
+          {
+            echo "## Full Collabora Office AAR Ready ($TAG)"
+            echo "- AAR Size: \`$AAR_SIZE\`"
+            echo "- Direct AAR URL:"
+            echo '```text'
+            echo "$DL_URL"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish build diagnostics on failure (1-Tap Copy)
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Collabora AAR Build Failed — Last 60 Log Lines"
+            echo '```text'
+            if [ -f "$BUILD_LOG" ]; then
+              tail -n 60 "$BUILD_LOG"
+            else
+              echo "No build log created yet."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
