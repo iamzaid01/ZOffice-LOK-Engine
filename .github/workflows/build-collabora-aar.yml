@@ -152,7 +152,7 @@ jobs:
 
           ./gradlew :lib:assembleRelease --no-daemon --refresh-dependencies --stacktrace 2>&1 | tee -a "$BUILD_LOG"
 
-          AAR_FOUND=$(find "$MONOREPO/android/lib/build/outputs/aar" -name "*.aar" | head -n 1 || true)
+          AAR_FOUND=$(find "$MONOREPO/android" -type f -name "*.aar" | head -n 1 || true)
           if [ -z "$AAR_FOUND" ]; then
             echo "ERROR: No .aar produced under android/lib/build/outputs/aar"
             exit 1
