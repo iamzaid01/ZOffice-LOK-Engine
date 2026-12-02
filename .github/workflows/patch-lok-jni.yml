@@ -13,12 +13,9 @@ permissions:
 
 jobs:
   patch-jni:
-    name: Fix Android Assets Root + COKit + JNI Renderer
+    name: Bundle Official Collabora COKit/Bootstrap + JNI Renderer
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-
-    env:
-      ANDROID_NDK_VERSION: "29.0.14206865"
 
     steps:
       - name: Download existing zoffice-lok-arm64-v8a.aar (5s, no tar.zst)
@@ -36,100 +33,46 @@ jobs:
             --clobber
           unzip -qo "$GITHUB_WORKSPACE/aar_work/zoffice-lok-arm64-v8a.aar" -d "$GITHUB_WORKSPACE/aar_unpacked"
 
-      - name: Fix Android assets/ root layout (program, share, etc/fonts/fonts.conf)
+      - name: Sparse-checkout official engine/android/Bootstrap from CollaboraOnline/online.mirror (2s)
         shell: bash
         run: |
           set -Eeuo pipefail
-          ASSETS="$GITHUB_WORKSPACE/aar_unpacked/assets"
-          mkdir -p "$ASSETS/program" "$ASSETS/share" "$ASSETS/etc/fonts"
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/CollaboraOnline/online.mirror.git \
+            "$GITHUB_WORKSPACE/co_bootstrap"
+          cd "$GITHUB_WORKSPACE/co_bootstrap"
+          git sparse-checkout set engine/android/Bootstrap/src
+          echo "=== Official Collabora Bootstrap Java files ==="
+          find engine/android/Bootstrap/src -name "*.java" | sort | tee "$GITHUB_WORKSPACE/co_java_files.txt"
 
-          # Move assets/lok/program -> assets/program and assets/lok/share -> assets/share
-          if [ -d "$ASSETS/lok/program" ]; then
-            cp -rn "$ASSETS/lok/program"/* "$ASSETS/program/" 2>/dev/null || true
-          fi
-          if [ -d "$ASSETS/lok/share" ]; then
-            cp -rn "$ASSETS/lok/share"/* "$ASSETS/share/" 2>/dev/null || true
-          fi
-          rm -rf "$ASSETS/lok"
+          {
+            echo "## Official Collabora COKit.java & Bootstrap.java"
+            echo '```java'
+            if [ -f "engine/android/Bootstrap/src/org/libreoffice/kit/COKit.java" ]; then
+              cat engine/android/Bootstrap/src/org/libreoffice/kit/COKit.java
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          # Generate Android-exact fundamentalrc (matches LibreOffice/Collabora Android assets/program/fundamentalrc)
-          cat > "$ASSETS/program/fundamentalrc" <<'RCEOF'
-          [Bootstrap]
-          LO_LIB_DIR=file://$APP_DATA_DIR/lib/
-          BRAND_BASE_DIR=file:///assets
-          BRAND_SHARE_SUBDIR=share
-          CONFIGURATION_LAYERS=xcsxcu:${BRAND_BASE_DIR}/share/registry res:${BRAND_BASE_DIR}/share/registry
-          URE_BIN_DIR=file:///assets/program
-          URE_MORE_TYPES=file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb
-          URE_MORE_SERVICES=file:///assets/program/services/services.rdb
-          RCEOF
-
-          cat > "$ASSETS/program/unorc" <<'UNORCEOF'
-          [Bootstrap]
-          URE_INTERNAL_LIB_DIR=file://$APP_DATA_DIR/lib/
-          UNO_TYPES=file:///assets/program/types.rdb file:///assets/program/types/offapi.rdb file:///assets/program/types/oovbaapi.rdb
-          UNO_SERVICES=file:///assets/program/services.rdb file:///assets/program/services/services.rdb
-          UNORCEOF
-
-          cat > "$ASSETS/program/sofficerc" <<'SOFFEOF'
-          [Bootstrap]
-          Logo=1
-          NativeProgress=1
-          URE_BOOTSTRAP=file:///assets/program/fundamentalrc
-          HOME=$APP_DATA_DIR/cache
-          OSL_SOCKET_PATH=$APP_DATA_DIR/cache
-          SOFFEOF
-
-          cat > "$ASSETS/etc/fonts/fonts.conf" <<'FONTSEOF'
-          <?xml version="1.0"?>
-          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
-          <fontconfig>
-            <dir>/system/fonts</dir>
-            <dir>/product/fonts</dir>
-            <cachedir>/data/local/tmp/fontconfig</cachedir>
-            <config></config>
-          </fontconfig>
-          FONTSEOF
-
-          ls -la "$ASSETS" "$ASSETS/program" "$ASSETS/etc/fonts"
-
-      - name: Update LokNativeRuntime.java (clean COKit init without duplicate Bootstrap.setup)
+      - name: Compile official Collabora Bootstrap + LokNativeRuntime into classes.jar
         shell: bash
         run: |
           set -Eeuo pipefail
           ANDROID_JAR=$(find "${ANDROID_HOME}/platforms" -name "android.jar" | sort -V | tail -n 1)
+          echo "Using android.jar: $ANDROID_JAR"
+
           SRC_DIR="$GITHUB_WORKSPACE/java_src"
           OUT_DIR="$GITHUB_WORKSPACE/classes_out"
-          mkdir -p "$SRC_DIR/org/libreoffice/android" "$SRC_DIR/org/libreoffice/kit" "$SRC_DIR/com/zoffice/lok" "$OUT_DIR"
+          mkdir -p "$SRC_DIR/com/zoffice/lok" "$OUT_DIR"
 
-          cat > "$SRC_DIR/org/libreoffice/android/Bootstrap.java" <<'JAVAEOF'
-          package org.libreoffice.android;
-
-          public final class Bootstrap {
-              public static native boolean setup(String dataDir, String cacheDir, String apkFile);
-              public static native void putenv(String string);
-              public static native void redirect_stdio(boolean state);
-              public static native void setCommandArgs(String[] args);
-          }
-          JAVAEOF
-
-          cat > "$SRC_DIR/org/libreoffice/kit/COKit.java" <<'JAVAEOF'
-          package org.libreoffice.kit;
-
-          import android.content.res.AssetManager;
-
-          public final class COKit {
-              public static native boolean initializeNative(String dataDir, String cacheDir, String apkFile, AssetManager assetManager);
-              public static native long getCOKitHandle();
-              public static native void putenv(String string);
-              public static native void redirectStdio(boolean state);
-          }
-          JAVAEOF
+          cp -r "$GITHUB_WORKSPACE/co_bootstrap/engine/android/Bootstrap/src"/* "$SRC_DIR/"
 
           cat > "$SRC_DIR/com/zoffice/lok/LokNativeRuntime.java" <<'JAVAEOF'
           package com.zoffice.lok;
 
           import android.content.Context;
+          import android.content.res.AssetManager;
+          import java.lang.reflect.Method;
           import org.libreoffice.kit.COKit;
 
           public final class LokNativeRuntime {
@@ -183,20 +126,49 @@ jobs:
                       String dataDir = ctx.getApplicationInfo().dataDir;
                       String cacheDir = ctx.getCacheDir().getCanonicalPath();
                       String apkFile = ctx.getPackageResourcePath();
-                      try { COKit.putenv("FONTCONFIG_FILE=/assets/etc/fonts/fonts.conf"); } catch (Throwable ignored) {}
-                      boolean ok = COKit.initializeNative(dataDir, cacheDir, apkFile, ctx.getAssets());
-                      if (!ok) {
-                          lastLoadError = "COKit.initializeNative returned false";
-                          return false;
+                      AssetManager am = ctx.getAssets();
+
+                      boolean inited = false;
+                      for (Method m : COKit.class.getMethods()) {
+                          if (m.getName().equals("init") && m.getParameterTypes().length == 1 && m.getParameterTypes()[0].isInstance(ctx)) {
+                              m.invoke(null, ctx);
+                              inited = true;
+                              break;
+                          }
                       }
-                      coKitHandle = COKit.getCOKitHandle();
-                      if (coKitHandle == 0L) {
+                      if (!inited) {
+                          for (Method m : COKit.class.getDeclaredMethods()) {
+                              if (m.getName().equals("initializeNative")) {
+                                  m.setAccessible(true);
+                                  Class<?>[] pts = m.getParameterTypes();
+                                  Object res = null;
+                                  if (pts.length == 4) {
+                                      res = m.invoke(null, dataDir, cacheDir, apkFile, am);
+                                  } else if (pts.length == 3) {
+                                      res = m.invoke(null, dataDir, cacheDir, apkFile);
+                                  }
+                                  if (res instanceof Boolean && !((Boolean) res)) {
+                                      lastLoadError = "COKit.initializeNative returned false";
+                                      return false;
+                                  }
+                                  inited = true;
+                                  break;
+                              }
+                          }
+                      }
+                      Method handleM = COKit.class.getDeclaredMethod("getCOKitHandle");
+                      handleM.setAccessible(true);
+                      Object hObj = handleM.invoke(null);
+                      long h = (hObj instanceof Number) ? ((Number) hObj).longValue() : 0L;
+                      if (h == 0L) {
                           lastLoadError = "COKit.getCOKitHandle returned 0";
                           return false;
                       }
+                      coKitHandle = h;
                       return true;
                   } catch (Throwable t) {
-                      lastLoadError = "COKit init error: " + t.getMessage();
+                      Throwable cause = (t.getCause() != null) ? t.getCause() : t;
+                      lastLoadError = "COKit init error: " + cause.getClass().getSimpleName() + ": " + cause.getMessage();
                       return false;
                   }
               }
@@ -213,10 +185,8 @@ jobs:
           }
           JAVAEOF
 
-          javac --release 11 -classpath "$ANDROID_JAR" -d "$OUT_DIR" \
-            "$SRC_DIR/org/libreoffice/android/Bootstrap.java" \
-            "$SRC_DIR/org/libreoffice/kit/COKit.java" \
-            "$SRC_DIR/com/zoffice/lok/LokNativeRuntime.java"
+          find "$SRC_DIR" -name "*.java" > "$GITHUB_WORKSPACE/sources.list"
+          javac --release 11 -classpath "$ANDROID_JAR" -d "$OUT_DIR" @"$GITHUB_WORKSPACE/sources.list"
 
           jar cf "$GITHUB_WORKSPACE/aar_unpacked/classes.jar" -C "$OUT_DIR" .
 
@@ -233,6 +203,3 @@ jobs:
           set -Eeuo pipefail
           gh release upload "$TAG" "$GITHUB_WORKSPACE/zoffice-lok-arm64-v8a.aar" \
             --repo "${{ github.repository }}" --clobber
-          {
-            echo "## Android assets/ root + fonts.conf + COKit patched in $TAG"
-          } >> "$GITHUB_STEP_SUMMARY"
