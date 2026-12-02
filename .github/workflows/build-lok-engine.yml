@@ -184,26 +184,42 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          cd "$GITHUB_WORKSPACE/collabora-office"
+          SOURCE_ROOT="$GITHUB_WORKSPACE/collabora-office"
+          ARCHIVE="$GITHUB_WORKSPACE/zoffice-libreoffice-engine-arm64-v8a.tar.zst"
+          NATIVE_DIR="$SOURCE_ROOT/engine/android/obj/local/arm64-v8a"
 
-          tar --zstd -cf "$GITHUB_WORKSPACE/zoffice-libreoffice-engine-arm64-v8a.tar.zst" \
+          # Confirm that the Android ARM64 library shown in the build log exists.
+          test -f "$NATIVE_DIR/liblo-native-code.so" || {
+            echo "ERROR: liblo-native-code.so was not generated at $NATIVE_DIR"
+            exit 1
+          }
+
+          # Preserve the original engine build outputs and the Android ARM64
+          # native library. This archive is not an AAR or a ready-to-use SDK.
+          tar --zstd -cf "$ARCHIVE" -C "$SOURCE_ROOT" \
             engine/instdir \
             engine/workdir \
             engine/config_host.mk \
             engine/config.status \
-            engine/autogen.input
+            engine/autogen.input \
+            engine/android/obj/local/arm64-v8a
 
-          sha256sum zoffice-libreoffice-engine-arm64-v8a.tar.zst \
-            > "$GITHUB_WORKSPACE/engine-sha256.txt"
-          ls -lh "$GITHUB_WORKSPACE/zoffice-libreoffice-engine-arm64-v8a.tar.zst"
+          test -s "$ARCHIVE"
+
+          # Use the absolute archive path. The previous workflow changed into
+          # collabora-office, so sha256sum looked in the wrong directory.
+          sha256sum "$ARCHIVE" > "$GITHUB_WORKSPACE/engine-sha256.txt"
+
+          ls -lh "$ARCHIVE"
+          cat "$GITHUB_WORKSPACE/engine-sha256.txt"
 
       - name: Upload engine build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ZOffice-LibreOffice-Engine-arm64-v8a
           path: |
-            zoffice-libreoffice-engine-arm64-v8a.tar.zst
-            engine-sha256.txt
+            ${{ github.workspace }}/zoffice-libreoffice-engine-arm64-v8a.tar.zst
+            ${{ github.workspace }}/engine-sha256.txt
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
