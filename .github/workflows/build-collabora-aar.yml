@@ -143,14 +143,14 @@ jobs:
               if "sendUnoCommand" in txt and "__zofficeMap" not in txt:
                   new_txt, n = re.subn(
                       r'(initialize\s*:\s*function\s*\([^)]*\)\s*\{)',
-                      r'\1\n\t\ttry { window.__zofficeMap = this; } catch (e) { /* ignore */ }',
+                      r"\1\n\t\tif (typeof window !== 'undefined') { window.__zofficeMap = this; }",
                       txt,
                       count=1
                   )
                   if n == 0:
                       new_txt, n = re.subn(
                           r'(sendUnoCommand\s*:\s*function\s*\([^)]*\)\s*\{)',
-                          r'\1\n\t\ttry { window.__zofficeMap = this; } catch (e) { /* ignore */ }',
+                          r"\1\n\t\tif (typeof window !== 'undefined') { window.__zofficeMap = this; }",
                           txt,
                           count=1
                       )
@@ -375,7 +375,7 @@ jobs:
                 if (m && typeof m.getDocType === "function") return m.getDocType();
                 if (document.getElementById("spreadsheet-toolbar")) return "spreadsheet";
                 if (document.getElementById("slide-sorter") || document.getElementById("presentation-controls-wrapper")) return "presentation";
-              } catch (e) {}
+              } catch (e) { /* ignore */ }
               return "text";
             };
 
@@ -383,7 +383,7 @@ jobs:
               try {
                 var dt = window.zofficeGetDocType();
                 if (document.body) document.body.setAttribute("data-doc-type", dt);
-              } catch (e) {}
+              } catch (e) { /* ignore */ }
             }
 
             window.addEventListener("load", function() {
@@ -420,7 +420,6 @@ jobs:
           if [ -f gradle.properties ]; then
             sed -i '/offline/d' gradle.properties || true
           fi
-          curl -fsSLI https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.11.0/gson-2.11.0.pom | head -n 5
 
           ./gradlew :lib:assembleRelease --no-daemon --refresh-dependencies --stacktrace 2>&1 | tee -a "$BUILD_LOG"
 
