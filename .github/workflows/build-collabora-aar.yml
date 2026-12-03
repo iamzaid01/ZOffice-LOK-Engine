@@ -10,7 +10,7 @@ on:
       release_tag:
         description: "GitHub Release tag for the full Collabora LOActivity AAR"
         required: false
-        default: "collabora-v1.0"
+        default: "collabora-v2.0"
 
 permissions:
   contents: write
@@ -138,6 +138,254 @@ jobs:
             --with-android-abi=arm64-v8a 2>&1 | tee -a "$BUILD_LOG"
           make -j"$BUILD_JOBS" 2>&1 | tee -a "$BUILD_LOG"
 
+      - name: Inject Zoffice WPS 1-to-1 Per-App Skin into Collabora cool.html (Word Blue / Excel Green / PPT Orange)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat <<'CSSEOF' > "$MONOREPO/browser/dist/zoffice-wps.css"
+          /* Zoffice WPS 1-to-1 Per-App Mobile UI Skin (Word Blue / Excel Green / PPT Orange)
+             Note: Never overrides canvas GPU layers or filters — keeps LibreOfficeKit rendering 100% crisp. */
+          :root {
+            --z-accent: #2F7BFF;
+            --z-accent-soft: rgba(47, 123, 255, 0.22);
+            --z-bar-bg: #141821;
+            --z-pill-bg: #1C2029;
+            --z-sheet-bg: #181C24;
+            --z-card-bg: #222733;
+            --z-border: rgba(255, 255, 255, 0.12);
+            --z-text: #F3F4F6;
+            --z-muted: #9CA3AF;
+          }
+
+          /* Per-App WPS Accent Colors */
+          body[data-doc-type="spreadsheet"],
+          .spreadsheet-color-indicator,
+          .calc-color-indicator {
+            --z-accent: #16A34A;
+            --z-accent-soft: rgba(22, 163, 74, 0.22);
+          }
+          body[data-doc-type="presentation"],
+          body[data-doc-type="drawing"],
+          .presentation-color-indicator,
+          .impress-color-indicator {
+            --z-accent: #EA580C;
+            --z-accent-soft: rgba(234, 88, 12, 0.22);
+          }
+
+          /* WPS Dark Sleek Top Toolbar */
+          #toolbar-up,
+          .main-nav,
+          #toolbar-wrapper {
+            background-color: var(--z-bar-bg) !important;
+            border-bottom: 1px solid var(--z-border) !important;
+            color: var(--z-text) !important;
+          }
+          #toolbar-up .w2ui-button,
+          #toolbar-up .unobutton,
+          #toolbar-up button {
+            border-radius: 10px !important;
+          }
+          #toolbar-up .w2ui-button.checked,
+          #toolbar-up .unobutton.selected,
+          #tb_actionbar_item_mobile_wizard.checked,
+          #tb_actionbar_item_insertion_mobile_wizard.checked {
+            background-color: var(--z-accent-soft) !important;
+            border: 1px solid var(--z-accent) !important;
+          }
+
+          /* WPS Floating Dark Pill Bottom Bar */
+          #toolbar-down {
+            background-color: var(--z-pill-bg) !important;
+            border: 1px solid var(--z-border) !important;
+            border-radius: 26px !important;
+            margin: 0 10px 8px 10px !important;
+            width: calc(100% - 20px) !important;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45) !important;
+            overflow: hidden !important;
+          }
+          #toolbar-down .w2ui-button.checked,
+          #toolbar-down .unobutton.selected {
+            background-color: var(--z-accent) !important;
+            border-radius: 14px !important;
+          }
+
+          /* WPS Floating Edit FAB (Blue for Word, Green for Excel, Orange for PPT) */
+          #mobile-edit-button {
+            background-color: var(--z-accent) !important;
+            border-radius: 999px !important;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45) !important;
+          }
+
+          /* WPS Rounded Dark Bottom Sheet (Mobile Wizard / Format / Tools) */
+          #mobile-wizard,
+          #mobile-wizard-content,
+          #mobile-wizard-header,
+          #mobile-wizard-tabs {
+            background-color: var(--z-sheet-bg) !important;
+            color: var(--z-text) !important;
+            border-color: var(--z-border) !important;
+          }
+          #mobile-wizard {
+            border-radius: 22px 22px 0 0 !important;
+            box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.55) !important;
+          }
+          #mobile-wizard .ui-header,
+          #mobile-wizard .ui-content,
+          #mobile-wizard .ui-expander-content {
+            background-color: var(--z-card-bg) !important;
+            color: var(--z-text) !important;
+            border-radius: 14px !important;
+            margin: 6px 10px !important;
+            border: 1px solid var(--z-border) !important;
+          }
+          #mobile-wizard .ui-tab.selected,
+          #mobile-wizard .ui-tab[aria-selected="true"] {
+            color: var(--z-accent) !important;
+            border-bottom: 2.5px solid var(--z-accent) !important;
+          }
+
+          /* WPS PowerPoint Slide Strip (Orange Active Border) */
+          #slide-sorter,
+          #presentation-controls-wrapper {
+            background-color: var(--z-bar-bg) !important;
+            border-top: 1px solid var(--z-border) !important;
+          }
+          .preview-frame {
+            border-radius: 8px !important;
+            overflow: hidden !important;
+          }
+          .preview-img-currentpart {
+            border: 2.5px solid #EA580C !important;
+            border-radius: 8px !important;
+            box-shadow: 0 0 12px rgba(234, 88, 12, 0.45) !important;
+          }
+
+          /* WPS Excel Sheet Tabs (Green Active Underline) */
+          #spreadsheet-toolbar,
+          #spreadsheet-tab-scroll {
+            background-color: #FFFFFF !important;
+            border-top: 1px solid #E5E7EB !important;
+          }
+          .spreadsheet-tab {
+            color: #4B5563 !important;
+            font-weight: 600 !important;
+          }
+          .spreadsheet-tab-selected {
+            color: #16A34A !important;
+            border-bottom: 2.5px solid #16A34A !important;
+            background-color: #F0FDF4 !important;
+          }
+
+          /* WPS Floating Dark Rounded Long-Press & Selection Context Popup */
+          .context-menu-list,
+          .context-menu-root,
+          .leaflet-popup-content-wrapper,
+          .cool-annotation-menu,
+          .ui-menu {
+            background-color: var(--z-pill-bg) !important;
+            color: var(--z-text) !important;
+            border: 1px solid var(--z-border) !important;
+            border-radius: 16px !important;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55) !important;
+            padding: 6px !important;
+          }
+          .context-menu-item,
+          .context-menu-item span,
+          .ui-menu-item {
+            background-color: transparent !important;
+            color: var(--z-text) !important;
+            border-radius: 10px !important;
+            min-height: 40px !important;
+            line-height: 40px !important;
+            padding: 0 14px !important;
+            font-size: 14px !important;
+          }
+          .context-menu-item.context-menu-hover,
+          .context-menu-item:active {
+            background-color: var(--z-accent-soft) !important;
+            color: #FFFFFF !important;
+          }
+          .context-menu-separator {
+            border-bottom: 1px solid var(--z-border) !important;
+            margin: 4px 8px !important;
+          }
+
+          /* WPS Dark Rounded Dialogs (Find & Replace, Insert Table, Hyperlink) */
+          .vex-content,
+          .ui-dialog,
+          .lokdialog_container {
+            background-color: var(--z-sheet-bg) !important;
+            color: var(--z-text) !important;
+            border: 1px solid var(--z-border) !important;
+            border-radius: 18px !important;
+            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6) !important;
+          }
+          .vex-dialog-button-primary,
+          .ui-pushbutton.default {
+            background-color: var(--z-accent) !important;
+            color: #FFFFFF !important;
+            border-radius: 10px !important;
+            border: none !important;
+          }
+
+          /* WPS Excel Clean White Formula Bar */
+          #formulabar,
+          #calc-inputbar,
+          #sc_input_window {
+            background-color: #FFFFFF !important;
+            color: #111827 !important;
+            border-bottom: 1px solid #E5E7EB !important;
+          }
+
+          /* Clean Canvas Backdrops (Never touches canvas GPU layer!) */
+          body[data-doc-type="presentation"] #document-container {
+            background-color: #141821 !important;
+          }
+          body[data-doc-type="text"] #document-container {
+            background-color: #E5E9F0 !important;
+          }
+          body[data-doc-type="spreadsheet"] #document-container {
+            background-color: #FFFFFF !important;
+          }
+          CSSEOF
+          sed -i 's/^          //' "$MONOREPO/browser/dist/zoffice-wps.css"
+
+          cat <<'JSEOF' > "$MONOREPO/browser/dist/zoffice-wps.js"
+          (function() {
+            function syncDocType() {
+              try {
+                var html = document.documentElement.className + " " + document.body.className;
+                var type = "text";
+                if (document.getElementById("spreadsheet-toolbar") || html.indexOf("calc") !== -1 || html.indexOf("spreadsheet") !== -1) {
+                  type = "spreadsheet";
+                } else if (document.getElementById("slide-sorter") || document.getElementById("presentation-controls-wrapper") || html.indexOf("impress") !== -1 || html.indexOf("presentation") !== -1) {
+                  type = "presentation";
+                }
+                if (document.body) {
+                  document.body.setAttribute("data-doc-type", type);
+                }
+              } catch (e) {}
+            }
+            window.addEventListener("load", syncDocType);
+            setInterval(syncDocType, 800);
+          })();
+          JSEOF
+          sed -i 's/^          //' "$MONOREPO/browser/dist/zoffice-wps.js"
+
+          python3 - "$MONOREPO/browser/dist" << 'INJEOF'
+          import sys
+          from pathlib import Path
+          dist = Path(sys.argv[1])
+          tag = '<link rel="stylesheet" href="zoffice-wps.css"><script src="zoffice-wps.js" defer></script></head>'
+          patched = 0
+          for html in dist.rglob("*.html"):
+              txt = html.read_text(errors="ignore")
+              if "zoffice-wps.css" not in txt and "</head>" in txt:
+                  html.write_text(txt.replace("</head>", tag, 1))
+                  patched += 1
+          print(f"Injected Zoffice WPS skin into {patched} HTML file(s) under {dist}")
+          INJEOF
+
       - name: Assemble official Collabora android/lib Release AAR (LOActivity)
         shell: bash
         run: |
@@ -161,11 +409,11 @@ jobs:
           sha256sum "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar" > "$GITHUB_WORKSPACE/zoffice-collabora-sha256.txt"
           ls -lh "$GITHUB_WORKSPACE/zoffice-collabora-arm64-v8a.aar"
 
-      - name: Publish permanent GitHub Release (collabora-v1.0)
+      - name: Publish permanent GitHub Release (collabora-v2.0)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.release_tag || 'collabora-v1.0' }}
+          TAG: ${{ github.event.inputs.release_tag || 'collabora-v2.0' }}
         run: |
           set -Eeuo pipefail
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
@@ -207,4 +455,5 @@ jobs:
               echo "No build log created yet."
             fi
             echo '```'
+
           } >> "$GITHUB_STEP_SUMMARY"
