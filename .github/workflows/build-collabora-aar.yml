@@ -143,14 +143,14 @@ jobs:
               if "sendUnoCommand" in txt and "__zofficeMap" not in txt:
                   new_txt, n = re.subn(
                       r'(initialize\s*:\s*function\s*\([^)]*\)\s*\{)',
-                      r'\1\n\t\ttry { window.__zofficeMap = this; } catch (e) {}',
+                      r'\1\n\t\ttry { window.__zofficeMap = this; } catch (e) { /* ignore */ }',
                       txt,
                       count=1
                   )
                   if n == 0:
                       new_txt, n = re.subn(
                           r'(sendUnoCommand\s*:\s*function\s*\([^)]*\)\s*\{)',
-                          r'\1\n\t\ttry { window.__zofficeMap = this; } catch (e) {}',
+                          r'\1\n\t\ttry { window.__zofficeMap = this; } catch (e) { /* ignore */ }',
                           txt,
                           count=1
                       )
